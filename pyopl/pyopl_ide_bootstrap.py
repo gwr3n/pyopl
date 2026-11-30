@@ -3964,7 +3964,7 @@ class OPLIDE(TkinterDnD.Tk):
 
     def _create_diff_preview_text(self, parent: ttk.Frame) -> tk.Text:
         """Create a read-only text widget for Ask revision previews."""
-        container = ttk.Frame(parent)
+        container = ttk.Frame(parent, style="Review.TFrame")
         container.pack(fill=tk.BOTH, expand=1)
         container.columnconfigure(0, weight=1)
         container.rowconfigure(0, weight=1)
@@ -3974,6 +3974,7 @@ class OPLIDE(TkinterDnD.Tk):
             font=(self.editor_font_family, max(10, self.current_font_size - 1)),
             relief=tk.FLAT,
             bd=0,
+            highlightthickness=0,
             padx=8,
             pady=8,
         )
@@ -3996,28 +3997,30 @@ class OPLIDE(TkinterDnD.Tk):
             pass
 
     def _configure_diff_preview_tags(self, text_widget: tk.Text) -> None:
-        """Apply VS Code-like diff colors to the preview text widget."""
+        """Match preview surfaces to the IDE while retaining diff highlights."""
+        colors = OPLIDE._theme_palette(self.theme_var.get())
         if self.theme_var.get() == _DARK_THEME:
-            bg = "#1f2329"
-            fg = "#e6edf3"
             add_bg = "#12261b"
             add_fg = "#7ee787"
             remove_bg = "#30151b"
             remove_fg = "#ffa198"
-            header_fg = "#8b949e"
         else:
-            bg = "#ffffff"
-            fg = "#24292f"
             add_bg = "#e6ffec"
             add_fg = "#1a7f37"
             remove_bg = "#ffebe9"
             remove_fg = "#cf222e"
-            header_fg = "#57606a"
-        text_widget.configure(bg=bg, fg=fg, insertbackground=fg)
-        text_widget.tag_configure("diff_header", foreground=header_fg)
+        text_widget.configure(
+            bg=colors["root_bg"],
+            fg=colors["editor_fg"],
+            highlightthickness=0,
+            insertbackground=colors["caret_fg"],
+            selectbackground=colors["list_select_bg"],
+            selectforeground=colors["editor_fg"],
+        )
+        text_widget.tag_configure("diff_header", foreground=colors["sidebar_muted"])
         text_widget.tag_configure("diff_add", background=add_bg, foreground=add_fg)
         text_widget.tag_configure("diff_remove", background=remove_bg, foreground=remove_fg)
-        text_widget.tag_configure("diff_context", foreground=fg)
+        text_widget.tag_configure("diff_context", foreground=colors["editor_fg"])
 
     def _populate_diff_preview_text(self, text_widget: tk.Text, original: str, revised: str) -> None:
         """Render a line-oriented diff preview into a read-only text widget."""
@@ -4069,11 +4072,12 @@ class OPLIDE(TkinterDnD.Tk):
             return
         window = tk.Toplevel(self)
         window.title("Review Changes")
+        OPLIDE._theme_dialog(self, window)
         window.geometry("980x700")
         window.transient(self)
         window.rowconfigure(0, weight=1)
         window.columnconfigure(0, weight=1)
-        notebook = ttk.Notebook(window)
+        notebook = ttk.Notebook(window, style="Review.TNotebook")
         notebook.grid(row=0, column=0, sticky="nsew", padx=10, pady=(10, 8))
         notebook.bind(
             "<<NotebookTabChanged>>",
@@ -4082,7 +4086,7 @@ class OPLIDE(TkinterDnD.Tk):
             ),
             add="+",
         )
-        footer = ttk.Frame(window)
+        footer = ttk.Frame(window, style="Review.TFrame")
         footer.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
         footer.columnconfigure(0, weight=1)
         ttk.Button(footer, text="Close", command=window.withdraw).grid(row=0, column=1)
@@ -4102,7 +4106,7 @@ class OPLIDE(TkinterDnD.Tk):
             tabs.append(("Data", pending.current_data, pending.revised_data))
         self._genai_diff_preview_texts = {}
         for label, original, revised in tabs:
-            frame = ttk.Frame(notebook, padding=(0, 0, 0, 0))
+            frame = ttk.Frame(notebook, style="Review.TFrame", padding=(0, 0, 0, 0))
             text_widget = self._create_diff_preview_text(frame)
             self._populate_diff_preview_text(text_widget, original, revised)
             notebook.add(frame, text=label)
@@ -8444,6 +8448,11 @@ class OPLIDE(TkinterDnD.Tk):
         OPLIDE._apply_theme_base_widgets(self, colors)
         OPLIDE._apply_theme_styles(self, colors)
         OPLIDE._apply_theme_optional_widgets(self, colors)
+        window = self._genai_diff_preview_window
+        if window is not None and window.winfo_exists():
+            OPLIDE._theme_dialog(self, window)
+            for text_widget in self._genai_diff_preview_texts.values():
+                self._configure_diff_preview_tags(text_widget)
 
     def _theme_dialog(self, dialog: tk.Toplevel) -> None:
         dialog.configure(bg=OPLIDE._theme_palette(self.theme_var.get())["root_bg"])
@@ -8606,6 +8615,21 @@ class OPLIDE(TkinterDnD.Tk):
                 style.map("TButton", background=[("active", "#383838"), ("pressed", "#383838")])
             else:
                 style.configure("TNotebook.Tab", padding=(12, 6))
+            style.configure("Review.TFrame", background=colors["root_bg"])
+            style.configure(
+                "Review.TNotebook",
+                background=colors["root_bg"],
+                lightcolor=colors["root_bg"],
+                darkcolor=colors["root_bg"],
+                bordercolor=colors["inset_border"],
+            )
+            style.configure("Review.TNotebook.Tab", background=colors["root_bg"])
+            style.map(
+                "Review.TNotebook.Tab",
+                background=[("selected", colors["root_bg"]), ("!selected", colors["root_bg"])],
+                lightcolor=[("selected", colors["root_bg"]), ("!selected", colors["root_bg"])],
+                bordercolor=[("selected", colors["inset_border"])],
+            )
             style.configure("Sidebar.TFrame", background=colors["sidebar_bg"])
             style.configure(
                 "SidebarHeader.TLabel",

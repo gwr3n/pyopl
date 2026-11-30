@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Match the Review Changes dialog surfaces to the IDE theme, removing white blocks while preserving diff highlights.
+
 ### Changed
 
 ### Removed

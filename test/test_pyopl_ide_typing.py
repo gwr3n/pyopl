@@ -109,9 +109,45 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 self.assertEqual((int(log.cget("padx")), int(log.cget("pady"))), (padding, padding))
                 for option in ("highlightbackground", "highlightcolor", "bg", "fg"):
                     self.assertEqual(log.cget(option), app.output_text.cget(option))
+                app._ensure_pending_genai_diff_preview_window()
+                app._populate_pending_genai_diff_tabs(
+                    app._genai_diff_preview_notebook,
+                    pyopl_ide_bootstrap._PendingGenAIRevision(
+                        revised_model="unchanged\nnew model",
+                        revised_data="new data",
+                        current_model="unchanged\nold model",
+                        current_data="old data",
+                        model_path="",
+                        data_path="",
+                        safe_ts="",
+                        had_data_file=False,
+                        session_id=None,
+                    ),
+                )
                 for theme in ("bootstrap-light", "bootstrap-dark"):
                     app.set_theme(theme)
                     colors = app._theme_palette(theme)
+                    review = app._genai_diff_preview_window
+                    notebook = app._genai_diff_preview_notebook
+                    self.assertEqual(review.cget("bg"), colors["root_bg"])
+                    self.assertEqual(app.style.lookup(notebook.cget("style"), "background"), colors["root_bg"])
+                    self.assertEqual(
+                        app.style.lookup(f"{notebook.cget('style')}.Tab", "background", ("selected",)), colors["root_bg"]
+                    )
+                    footer = review.grid_slaves(row=1, column=0)[0]
+                    self.assertEqual(app.style.lookup(footer.cget("style"), "background"), colors["root_bg"])
+                    self.assertEqual(len(app._genai_diff_preview_texts), 2)
+                    for diff_text in app._genai_diff_preview_texts.values():
+                        for frame in (diff_text.master, diff_text.master.master):
+                            self.assertEqual(app.style.lookup(frame.cget("style"), "background"), colors["root_bg"])
+                        self.assertEqual(diff_text.cget("bg"), colors["root_bg"])
+                        self.assertEqual(diff_text.cget("fg"), colors["editor_fg"])
+                        self.assertEqual(int(diff_text.cget("highlightthickness")), 0)
+                        self.assertEqual(diff_text.cget("state"), "disabled")
+                        self.assertTrue(diff_text.tag_ranges("diff_add"))
+                        self.assertTrue(diff_text.tag_ranges("diff_remove"))
+                        self.assertNotEqual(diff_text.tag_cget("diff_add", "background"), colors["root_bg"])
+                        self.assertNotEqual(diff_text.tag_cget("diff_remove", "background"), colors["root_bg"])
                     comparison = pyopl_ide_bootstrap._ComparisonDialog(app)
                     comparison.open()
                     try:
@@ -3175,6 +3211,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
             _apply_macos_theme_appearance=lambda _theme: None,
             _configure_tk_scrollbar=lambda *_args, **_kwargs: None,
             _strip_focus_from_ttk_layout=lambda layout: layout,
+            _genai_diff_preview_window=None,
             model_text=DummyWidget(),
             data_text=DummyWidget(),
             output_text=DummyWidget(),
