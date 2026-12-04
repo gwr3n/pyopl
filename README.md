@@ -112,27 +112,27 @@ Below, we provide model and data file for our knapsack example.
 Example contents for `knapsack.mod`:
 ```opl
 // knapsack.mod
-int+ n = ...; // non-negative integer parameter
-float+ c = ...; // non-negative float parameter
-float+ w[1..n] = ...; // indexed parameter
+int+ n = ...;               // non-negative integer parameter
+float+ c = ...;             // non-negative float parameter
+float+ w[1..n] = ...;       // indexed parameter
 float+ v[1..n] = ...;
 
-dvar boolean x[1..n];
+dvar boolean x[1..n];       // decision variables (item selectors)
 
-maximize sum(i in 1..n) v[i] * x[i];
+maximize sum(i in 1..n) v[i] * x[i]; // objective function
+
 subject to {
-    sum(i in 1..n) w[i] * x[i] <= c;
-    forall(i in 1..n) x[i] >= 0;
+    sum(i in 1..n) w[i] * x[i] <= c; // knapsack capacity constraint
 }
 ```
 
 Example contents for `knapsack.dat`:
 ```opl
 // knapsack.dat
-n = 4;
-c = 10;
-w = [2, 3, 4, 5];
-v = [3, 4, 5, 6];
+n = 4;               // number of items
+c = 10;              // knapsack capacity
+w = [2, 3, 4, 5];    // item weights
+v = [3, 4, 5, 6];    // item values
 ```
 
 See `tools/examples.py` for a repository of examples. 
