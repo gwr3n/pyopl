@@ -240,8 +240,13 @@ class TestPyOPLIDETyping(unittest.TestCase):
             comparison.close()
         worker = mock.Mock()
         worker.get_nowait.side_effect = queue.Empty()
+        exemplar = {
+            "name": "example",
+            "folders": ("Local exemplars", "Routing", "Fleet"),
+            "description_path": Path("missing-example-description.md"),
+        }
         with (
-            mock.patch.object(app, "_available_exemplars", return_value=[]),
+            mock.patch.object(app, "_available_exemplars", return_value=[exemplar]),
             mock.patch.object(pyopl_ide_bootstrap, "ExemplarRankingWorker", return_value=worker),
         ):
             existing_windows = set(app.winfo_children())
@@ -250,9 +255,32 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 exemplar_dialog = (set(app.winfo_children()) - existing_windows).pop()
                 self.assertEqual(exemplar_dialog.cget("bg"), colors["root_bg"])
                 content = exemplar_dialog.grid_slaves(row=2, column=0)[0]
-                for column in (0, 1):
-                    frame = content.grid_slaves(row=0, column=column)[0]
-                    widget = frame.grid_slaves(row=0, column=0)[0]
+                tree_frame, description_frame = (content.grid_slaves(row=0, column=column)[0] for column in (0, 1))
+                tree = tree_frame.grid_slaves(row=0, column=0)[0]
+                self.assertEqual(app.style.lookup(tree.cget("style"), "fieldbackground"), colors["editor_bg"])
+                (source,) = tree.get_children()
+                (routing,) = tree.get_children(source)
+                (fleet,) = tree.get_children(routing)
+                (model,) = tree.get_children(fleet)
+                self.assertEqual(
+                    [tree.item(row, "text") for row in (source, routing, fleet, model)],
+                    ["Local exemplars", "Routing", "Fleet", "example"],
+                )
+                self.assertEqual(tree.selection(), (model,))
+                self.assertTrue(tree.item(routing, "open"))
+                # Map the dialog independently of the withdrawn test parent.
+                exemplar_dialog.transient("")
+                exemplar_dialog.deiconify()
+                exemplar_dialog.update_idletasks()
+                self.assertEqual(tree.yview()[0], 0)
+                self.assertTrue(tree.bbox(source, "#0"))
+                self.assertTrue(tree.bbox(model, "#0"))
+                self.assertEqual(tree.bbox(routing, "#0")[0] - tree.bbox(source, "#0")[0], app.style.scaling.logical(10))
+                tree.item(routing, open=False)
+                self.assertFalse(tree.bbox(model))
+                tree.item(routing, open=True)
+                self.assertTrue(tree.item(routing, "open"))
+                for widget in (tree_frame, description_frame.grid_slaves(row=0, column=0)[0]):
                     self.assertEqual(widget.cget("bg"), colors["editor_bg"])
                     self.assertEqual(widget.cget("highlightbackground"), colors["inset_border"])
             finally:
@@ -845,7 +873,8 @@ class TestPyOPLIDETyping(unittest.TestCase):
         dialog = mock.Mock()
         entry = mock.Mock()
         exemplar_list = mock.Mock()
-        exemplar_list.curselection.return_value = ()
+        exemplar_list.get_children.return_value = ()
+        exemplar_list.selection.return_value = ()
         search = mock.Mock()
         search.closed = False
         search.start_search.return_value = True
@@ -855,7 +884,8 @@ class TestPyOPLIDETyping(unittest.TestCase):
             mock.patch.object(pyopl_ide_bootstrap, "_ExemplarSearchState", return_value=search),
             mock.patch.object(pyopl_ide_bootstrap.tk, "Toplevel", return_value=dialog),
             mock.patch.object(pyopl_ide_bootstrap.tk, "StringVar", side_effect=[search_var, mock.Mock()]),
-            mock.patch.object(pyopl_ide_bootstrap.tk, "Listbox", return_value=exemplar_list),
+            mock.patch.object(pyopl_ide_bootstrap.tk, "Frame"),
+            mock.patch.object(pyopl_ide_bootstrap.ttk, "Treeview", return_value=exemplar_list),
             mock.patch.object(pyopl_ide_bootstrap.tk, "Text"),
             mock.patch.object(pyopl_ide_bootstrap.ttk, "Entry", return_value=entry),
             mock.patch.object(pyopl_ide_bootstrap.ttk, "Frame"),
@@ -867,20 +897,12 @@ class TestPyOPLIDETyping(unittest.TestCase):
             bindings = {call.args[0]: call.args[1] for call in entry.bind.call_args_list}
             self.assertEqual(value[0], "Search exemplars")
             self.assertEqual(dialog.configure.call_args, mock.call(bg="#f8f9fa"))
-            listbox_options = pyopl_ide_bootstrap.tk.Listbox.call_args.kwargs
-            self.assertEqual(listbox_options["font"], "TkDefaultFont")
-            self.assertEqual(listbox_options["selectbackground"], "#cfe0ff")
-            self.assertEqual(listbox_options["relief"], pyopl_ide_bootstrap.tk.FLAT)
-            self.assertNotIn("bd", listbox_options)
-            self.assertEqual(listbox_options["highlightthickness"], 1)
-            self.assertEqual(listbox_options["highlightbackground"], "#ced4da")
-            self.assertEqual(listbox_options["highlightcolor"], "#ced4da")
             description_options = pyopl_ide_bootstrap.tk.Text.call_args.kwargs
             self.assertEqual(description_options["font"], "TkDefaultFont")
             self.assertEqual(description_options["highlightthickness"], 1)
             self.assertEqual(description_options["highlightbackground"], "#ced4da")
             self.assertEqual(entry.configure.call_args, mock.call(style="ExemplarSearchHint.TEntry"))
-            host.style.configure.assert_called_once_with(
+            host.style.configure.assert_any_call(
                 "ExemplarSearchHint.TEntry", foreground=OPLIDE._theme_palette("bootstrap-light")["sidebar_muted"]
             )
             self.assertEqual(bindings["<Button-1>"](None), "break")
@@ -909,6 +931,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_retrieve_copy_failure_keeps_dialog_and_editors_unchanged(self):
         exemplar = {
             "name": "fleet",
+            "folders": ("Local exemplars", "Routing"),
             "description_path": Path("/tmp/fleet.md"),
             "model_path": Path("/tmp/fleet.mod"),
             "data_path": Path("/tmp/fleet.dat"),
@@ -932,14 +955,17 @@ class TestPyOPLIDETyping(unittest.TestCase):
         dialog = mock.Mock()
         dialog.after.return_value = "poll-id"
         exemplar_list = mock.Mock()
-        exemplar_list.curselection.return_value = (0,)
+        exemplar_list.get_children.return_value = ()
+        exemplar_list.insert.side_effect = ["source", "folder", "model"]
+        exemplar_list.selection.return_value = ("folder",)
         worker = mock.Mock()
         with (
             mock.patch.object(pyopl_ide_bootstrap.GenAIStrategyBase, "default_models_dirs", return_value=[]),
             mock.patch.object(pyopl_ide_bootstrap, "ExemplarRankingWorker", return_value=worker),
             mock.patch.object(pyopl_ide_bootstrap.tk, "Toplevel", return_value=dialog),
             mock.patch.object(pyopl_ide_bootstrap.tk, "StringVar", return_value=mock.Mock()),
-            mock.patch.object(pyopl_ide_bootstrap.tk, "Listbox", return_value=exemplar_list),
+            mock.patch.object(pyopl_ide_bootstrap.tk, "Frame"),
+            mock.patch.object(pyopl_ide_bootstrap.ttk, "Treeview", return_value=exemplar_list),
             mock.patch.object(pyopl_ide_bootstrap.tk, "Text", return_value=mock.Mock()),
             mock.patch.object(pyopl_ide_bootstrap.ttk, "Label", return_value=mock.Mock()),
             mock.patch.object(pyopl_ide_bootstrap.ttk, "Entry", return_value=mock.Mock()),
@@ -949,6 +975,17 @@ class TestPyOPLIDETyping(unittest.TestCase):
             mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as showerror,
         ):
             OPLIDE.retrieve_exemplar(host)
+            self.assertEqual(
+                exemplar_list.insert.call_args_list,
+                [
+                    mock.call("", "end", text="Local exemplars", open=True),
+                    mock.call("source", "end", text="Routing", open=True),
+                    mock.call("folder", "end", text="fleet"),
+                ],
+            )
+            button.call_args_list[0].kwargs["command"]()
+            host._resolve_editor_replacement.assert_not_called()
+            exemplar_list.selection.return_value = ("model",)
             button.call_args_list[0].kwargs["command"]()
 
         previous_cleanup.assert_called_once_with(None)
@@ -962,22 +999,25 @@ class TestPyOPLIDETyping(unittest.TestCase):
         host._exemplar_search_cleanup(None)
         worker.close.assert_called_once_with(wait=False)
 
-    def test_exemplar_catalog_only_lists_complete_triplets_once(self):
+    def test_exemplar_catalog_keeps_nested_folders_from_both_roots(self):
         with TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            complete = root / "complete"
-            complete.mkdir()
-            (complete / "complete.md").write_text("description", encoding="utf-8")
-            (complete / "complete.mod").write_text("model", encoding="utf-8")
-            (complete / "complete.dat").write_text("data", encoding="utf-8")
-            incomplete = root / "incomplete"
-            incomplete.mkdir()
+            packaged = Path(tmpdir) / "package" / "opl_models"
+            local = Path(tmpdir) / "project" / "opl_models"
+            for complete in (packaged / "routing" / "fleet" / "example", local / "example"):
+                complete.mkdir(parents=True)
+                for suffix in ("md", "mod", "dat"):
+                    (complete / f"example.{suffix}").write_text(suffix, encoding="utf-8")
+            incomplete = local / "routing" / "incomplete"
+            incomplete.mkdir(parents=True)
             (incomplete / "incomplete.md").write_text("description", encoding="utf-8")
 
-            entries = OPLIDE._available_exemplars([root, root])
+            entries = OPLIDE._available_exemplars([packaged, local, local])
 
-            self.assertEqual([entry["name"] for entry in entries], ["complete"])
-            self.assertEqual(entries[0]["model_path"], complete / "complete.mod")
+            self.assertEqual([entry["name"] for entry in entries], ["example", "example"])
+            self.assertEqual(
+                [entry["folders"] for entry in entries], [("Packaged exemplars", "routing", "fleet"), ("Local exemplars",)]
+            )
+            self.assertEqual(entries[1]["model_path"], local / "example" / "example.mod")
 
     def test_file_menu_quit_entry_is_platform_appropriate(self):
         class FakeMenu:

@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Show the selected few-shot exemplar filenames in GenAI output, not just the candidate count.
+- Skip retrieved exemplars with data files over 32 KiB in Rhetor GenAI and the standalone Copilot generation skill, using the next ranked matches instead.
 - Match the Review Changes dialog surfaces to the IDE theme, removing white blocks while preserving diff highlights.
+- Keep the first row visible when opening Retrieve Exemplar and use more compact folder indentation.
 
 ### Changed
+
+- Browse packaged and local models in expandable folders in Retrieve Exemplar.
 
 ### Removed
 

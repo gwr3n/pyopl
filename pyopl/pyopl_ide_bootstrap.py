@@ -1441,15 +1441,11 @@ class _GenAIRevisionState:
 class _ExemplarSearchState:
     worker: ExemplarRankingWorker
     exemplars: list[dict[str, Any]]
-    entries: list[dict[str, Any]] = field(init=False)
     generation: int = 0
     search_after_id: Optional[str] = None
     poll_after_id: Optional[str] = None
     worker_ready: bool = False
     closed: bool = False
-
-    def __post_init__(self) -> None:
-        self.entries = self.exemplars
 
     @staticmethod
     def classify_result(
@@ -4681,9 +4677,10 @@ class OPLIDE(TkinterDnD.Tk):
         """Return complete exemplar triplets from the packaged and local model roots."""
         roots = models_dirs if models_dirs is not None else GenAIStrategyBase.default_models_dirs()
         exemplars: dict[Path, dict[str, Any]] = {}
-        for root in roots:
+        for index, root in enumerate(roots):
             if not root.is_dir():
                 continue
+            source = "Packaged exemplars" if index == 0 else "Local exemplars"
             for description_path in sorted(root.rglob("*.md")):
                 if not description_path.is_file():
                     continue
@@ -4695,6 +4692,7 @@ class OPLIDE(TkinterDnD.Tk):
                     resolved_description,
                     {
                         "name": description_path.parent.name or description_path.stem,
+                        "folders": (source, *description_path.relative_to(root).parts[:-2]),
                         "description_path": description_path,
                         "model_path": model_path,
                         "data_path": data_path,
@@ -4771,23 +4769,32 @@ class OPLIDE(TkinterDnD.Tk):
         content_frame.columnconfigure(0, weight=1, minsize=180)
         content_frame.columnconfigure(1, weight=2, minsize=180)
 
-        list_frame = ttk.Frame(content_frame, style="Editor.TFrame")
-        list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        list_frame.rowconfigure(0, weight=1)
-        list_frame.columnconfigure(0, weight=1)
-        exemplar_list = tk.Listbox(
-            list_frame,
-            exportselection=False,
-            font=self.interface_button_font,
+        list_frame = tk.Frame(
+            content_frame,
             bg=colors["editor_bg"],
-            fg=colors["editor_fg"],
-            selectbackground=colors["list_select_bg"],
-            selectforeground=colors["editor_fg"],
-            relief=tk.FLAT,
             highlightthickness=1,
             highlightbackground=colors["inset_border"],
             highlightcolor=colors["inset_border"],
         )
+        list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
+        list_frame.rowconfigure(0, weight=1)
+        list_frame.columnconfigure(0, weight=1)
+        self.style.configure(
+            "Exemplar.Treeview",
+            font=self.interface_button_font,
+            indent=self.style.scaling.logical(10),
+            background=colors["editor_bg"],
+            fieldbackground=colors["editor_bg"],
+            foreground=colors["editor_fg"],
+            borderwidth=0,
+        )
+        self.style.map(
+            "Exemplar.Treeview",
+            background=[("selected", colors["list_select_bg"])],
+            foreground=[("selected", colors["editor_fg"])],
+        )
+        exemplar_list = ttk.Treeview(list_frame, style="Exemplar.Treeview", show="tree", selectmode="browse")
+        exemplar_list.column("#0", width=180, minwidth=0)
         exemplar_list.grid(row=0, column=0, sticky="nsew")
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=exemplar_list.yview)
         exemplar_list.configure(yscrollcommand=scrollbar.set)
@@ -4825,32 +4832,46 @@ class OPLIDE(TkinterDnD.Tk):
         )
 
         search = _ExemplarSearchState(ExemplarRankingWorker(models_dirs), exemplars)
+        visible_exemplars: dict[str, dict[str, Any]] = {}
 
-        def show_entries(entries: list[dict[str, Any]]) -> None:
-            search.entries = entries
-            exemplar_list.delete(0, tk.END)
+        def show_entries(entries: list[dict[str, Any]], *, browse: bool = False) -> None:
+            exemplar_list.delete(*exemplar_list.get_children())
+            visible_exemplars.clear()
+            folders: dict[tuple[str, ...], str] = {}
             for exemplar in entries:
-                exemplar_list.insert(tk.END, str(exemplar["name"]))
+                parent = ""
+                folder_path: tuple[str, ...] = ()
+                for name in exemplar["folders"] if browse else ():
+                    folder_path += (name,)
+                    if folder_path not in folders:
+                        folders[folder_path] = exemplar_list.insert(
+                            parent, tk.END, text=name, open=not parent or not visible_exemplars
+                        )
+                    parent = folders[folder_path]
+                row = exemplar_list.insert(parent, tk.END, text=str(exemplar["name"]))
+                visible_exemplars[row] = exemplar
             empty_var.set("No matching exemplars." if not entries else "")
-            if entries:
-                exemplar_list.selection_set(0)
-                exemplar_list.activate(0)
+            if visible_exemplars:
+                first_row = next(iter(visible_exemplars))
+                exemplar_list.selection_set(first_row)
+                exemplar_list.focus(first_row)
+                exemplar_list.yview_moveto(0)
             update_description()
 
+        def selected_exemplar() -> Optional[dict[str, Any]]:
+            selection = exemplar_list.selection()
+            return visible_exemplars.get(selection[0]) if selection else None
+
         def update_description(_event: Any = None) -> None:
-            selection = exemplar_list.curselection()
+            exemplar = selected_exemplar()
+            retrieve_button.state(["!disabled" if exemplar is not None else "disabled"])
             description = ""
-            if selection:
-                entries = search.entries
-                if selection[0] < len(entries):
-                    description_path = Path(entries[selection[0]]["description_path"])
-                    try:
-                        description = description_path.read_text(encoding="utf-8")
-                    except (OSError, UnicodeError):
-                        logging.getLogger(__name__).debug(
-                            "Unable to read exemplar description: %s",
-                            description_path,
-                        )
+            if exemplar is not None:
+                description_path = Path(exemplar["description_path"])
+                try:
+                    description = description_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    logging.getLogger(__name__).debug("Unable to read exemplar description: %s", description_path)
             description_text.configure(state="normal")
             description_text.delete("1.0", tk.END)
             description_text.insert("1.0", description)
@@ -4889,7 +4910,7 @@ class OPLIDE(TkinterDnD.Tk):
                 empty_var.set(str(exc))
                 return
             if not searching:
-                show_entries(exemplars)
+                show_entries(exemplars, browse=True)
                 return
             empty_var.set("Searching...")
 
@@ -4908,14 +4929,11 @@ class OPLIDE(TkinterDnD.Tk):
             return None
 
         def retrieve(_event: Any = None) -> None:
-            selection = exemplar_list.curselection()
-            if not selection:
-                return
-            if search.closed or selection[0] >= len(search.entries):
+            exemplar = selected_exemplar()
+            if search.closed or exemplar is None:
                 return
             if not self._resolve_editor_replacement("Retrieve Exemplar", model=True, data=True):
                 return
-            exemplar = search.entries[selection[0]]
             try:
                 model_path, data_path = self._copy_exemplar_to_tmp(
                     Path(exemplar["model_path"]), Path(exemplar["data_path"]), str(exemplar["name"])
@@ -4929,6 +4947,14 @@ class OPLIDE(TkinterDnD.Tk):
             self.status_var.set(f"Retrieved exemplar: {exemplar['name']}")
             close_dialog()
 
+        def retrieve_on_double_click(event: tk.Event) -> Optional[str]:
+            row = exemplar_list.identify_row(event.y)
+            if row not in visible_exemplars:
+                return None
+            exemplar_list.selection_set(row)
+            retrieve()
+            return "break"
+
         def close_dialog(_event: Any = None) -> None:
             if search.closed:
                 return
@@ -4941,7 +4967,8 @@ class OPLIDE(TkinterDnD.Tk):
 
         actions = ttk.Frame(dialog)
         actions.grid(row=4, column=0, sticky="e", padx=12, pady=(4, 12))
-        ttk.Button(actions, text="Retrieve", command=retrieve).grid(row=0, column=0)
+        retrieve_button = ttk.Button(actions, text="Retrieve", command=retrieve)
+        retrieve_button.grid(row=0, column=0)
         ttk.Button(actions, text="Cancel", command=close_dialog).grid(row=0, column=1, padx=(8, 0))
         search_entry.bind("<KeyPress>", on_search_key)
         search_entry.bind("<Button-1>", on_search_click)
@@ -4951,12 +4978,12 @@ class OPLIDE(TkinterDnD.Tk):
         search_entry.bind("<KeyRelease>", schedule_search)
         search_entry.bind("<<Paste>>", on_search_paste)
         search_entry.bind("<<Cut>>", on_search_cut)
-        exemplar_list.bind("<<ListboxSelect>>", update_description)
-        exemplar_list.bind("<Double-Button-1>", retrieve)
+        exemplar_list.bind("<<TreeviewSelect>>", update_description)
+        exemplar_list.bind("<Double-Button-1>", retrieve_on_double_click)
         dialog.bind("<Return>", retrieve)
         dialog.bind("<Escape>", close_dialog)
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
-        show_entries(exemplars)
+        show_entries(exemplars, browse=True)
         try:
             search.worker.start()
         except Exception as exc:
@@ -8353,7 +8380,7 @@ class OPLIDE(TkinterDnD.Tk):
 
     def _overlay_scrollbar(
         self,
-        widget: tk.Text | tk.Listbox,
+        widget: tk.Text | tk.Listbox | ttk.Treeview,
         scrollbar: tk.Scrollbar | ttk.Scrollbar,
         *,
         orient: str = tk.VERTICAL,
@@ -8361,7 +8388,7 @@ class OPLIDE(TkinterDnD.Tk):
     ) -> None:
         """Float a transient scrollbar above its scrollable widget."""
         view = widget.xview if orient == tk.HORIZONTAL else widget.yview
-        border = int(widget.cget("highlightthickness"))
+        border = 0 if isinstance(widget, ttk.Treeview) else int(widget.cget("highlightthickness"))
         hide_job: Optional[str] = None
         show_job: Optional[str] = None
         previous_first: Optional[float] = None

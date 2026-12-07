@@ -465,11 +465,38 @@ class TestGenAIStrategyBaseHelpers(unittest.TestCase):
         self.assertEqual(len(examples), 1)
         self.assertEqual(examples[0]["description"], "first description")
 
+    def test_few_shot_retrieval_skips_oversized_data_without_reading_it(self) -> None:
+        base = GenAIStrategyBase(logger=genai_pricing.logger)
+        messages: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for stem in ("large", "fits"):
+                (root / f"{stem}.md").write_text(stem, encoding="utf-8")
+                (root / f"{stem}.mod").write_text("model", encoding="utf-8")
+            data = "é" * 16384
+            (root / "large.dat").write_text(data + "x", encoding="utf-8")
+            (root / "fits.dat").write_text(data, encoding="utf-8")
+            hits = [{"path": str(root / f"{stem}.md")} for stem in ("large", "fits")]
+
+            with (
+                patch.object(strategy_base, "rag_rank", return_value=hits),
+                patch.object(base, "safe_read_text", wraps=base.safe_read_text) as read_text,
+            ):
+                examples = base.gather_few_shots("query", k=1, models_dir=root, progress=messages.append)
+
+            self.assertEqual([ex["description"] for ex in examples], ["fits"])
+            self.assertEqual(examples[0]["data"], data)
+            self.assertNotIn(root / "large.dat", [call.args[0] for call in read_text.call_args_list])
+            self.assertTrue(any("large.dat" in message and "32768" in message for message in messages))
+            self.assertEqual(messages[-1], "[RAG] Selected few-shot examples: fits.mod")
+
     def test_few_shot_retrieval_skips_hits_that_raise_while_reading(self) -> None:
         base = GenAIStrategyBase(logger=genai_pricing.logger)
+        messages: list[str] = []
         with patch.object(strategy_base, "rag_rank", return_value=[{"path": "broken.md"}]):
             with patch.object(base, "safe_read_text", side_effect=OSError("read failed")):
-                self.assertEqual(base.gather_few_shots("query", models_dir="models"), [])
+                self.assertEqual(base.gather_few_shots("query", models_dir="models", progress=messages.append), [])
+        self.assertEqual(messages[-1], "[RAG] No few-shot examples selected")
 
     def test_get_grammar_implementation_rejects_invalid_mode(self) -> None:
         self.assertEqual(GenAIStrategyBase.get_grammar_implementation(Grammar.NONE), "")
@@ -587,7 +614,7 @@ class TestGenAIStrategyBaseHelpers(unittest.TestCase):
         ):
             self.assertEqual(base.gather_few_shots("query"), [])
 
-        rank.assert_called_once_with(query="query", models_dir=roots, top_k=base.FEW_SHOT_TOP_K)
+        rank.assert_called_once_with(query="query", models_dir=roots, top_k=0)
 
     def test_base_image_payload_helpers(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -94,6 +94,7 @@ class GenAIStrategyBase:
     MAX_OUTPUT_TOKENS: Optional[int] = None
     FEW_SHOT_TOP_K: int = 3
     FEW_SHOT_MAX_CHARS: int = 2**31 - 1
+    FEW_SHOT_MAX_DATA_BYTES: int = 32 * 1024
 
     def __init__(
         self,
@@ -282,8 +283,9 @@ class GenAIStrategyBase:
         examples: List[Dict[str, str]] = []
         try:
             self.notify(progress, f"[RAG] Retrieving few-shot examples (k={top_k})")
-            hits = rag_rank(query=problem_description, models_dir=search_dirs, top_k=top_k)
-            self.notify(progress, f"[RAG] Found {len(hits)} few-shot candidates: {[Path(hit['path']).name for hit in hits]}")
+            # Apply top_k after filtering so skipped hits don't consume an example slot.
+            hits = rag_rank(query=problem_description, models_dir=search_dirs, top_k=0)
+            self.notify(progress, f"[RAG] Found {len(hits)} few-shot candidates")
         except Exception as e:
             self._logger.debug(f"Few-shot retrieval skipped: {e}")
             self.notify(progress, "[RAG] Few-shot retrieval failed; continuing without examples")
@@ -295,6 +297,14 @@ class GenAIStrategyBase:
                 desc_text = self.safe_read_text(desc_path)
                 mod_path, dat_path = self.find_pair_in_folder(desc_path)
                 if not desc_text or not mod_path or not dat_path:
+                    continue
+                data_bytes = dat_path.stat().st_size
+                if data_bytes > self.FEW_SHOT_MAX_DATA_BYTES:
+                    self.notify(
+                        progress,
+                        f"[RAG] Skipping {dat_path.name}: {data_bytes} bytes exceeds the "
+                        f"{self.FEW_SHOT_MAX_DATA_BYTES}-byte few-shot data limit",
+                    )
                     continue
                 mod_text = self.safe_read_text(mod_path)
                 dat_text = self.safe_read_text(dat_path)
@@ -315,6 +325,10 @@ class GenAIStrategyBase:
             except Exception as e:
                 self._logger.debug(f"Skipping example due to error: {e}")
                 continue
+        selected = ", ".join(Path(example["model_path"]).name for example in examples)
+        self.notify(
+            progress, f"[RAG] Selected few-shot examples: {selected}" if selected else "[RAG] No few-shot examples selected"
+        )
         return examples
 
     @staticmethod
