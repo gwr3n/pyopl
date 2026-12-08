@@ -179,7 +179,7 @@ python -m pyopl
 
 If installed as a package, the `pyopl` console command can be used in place of `python -m pyopl`.
 
-This opens the Rhetor IME window. You can open `.mod` model files and optional `.dat` data files, generate or revise formulations with GenAI assistance, edit them directly, solve them from the interface, export generated artifacts, and choose either Gurobi or HiGHS from the Solve menu. File > Import model... reads linear `.lp` or `.mps` files with HiGHS and opens timestamped `.mod` and `.dat` files in the current working directory's `tmp/` folder. Conversion runs in a separate process so the progress dialog remains responsive even during the native HiGHS read. Stop terminates the worker and removes incomplete outputs. Large data files opened from the file menu, drag-and-drop, exemplars, or a saved session display a progress bar and load in scheduled chunks to keep the interface responsive; syntax highlighting and fold detection are disabled for very large editor text. Indicator constraints, quadratic objectives, and semi-continuous/semi-integer variables are not supported by this importer.
+
 
 ### Sessions and Model Versions
 
