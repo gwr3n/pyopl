@@ -146,6 +146,12 @@ See `tools/examples.py` for a repository of examples.
 | [Wagner-Whitin's Dynamic Lot Sizing Problem](https://www.linkedin.com/pulse/wagner-whitins-dynamic-lot-sizing-problem-roberto-rossi-to2ue/) | [![Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/gwr3n/pyopl/blob/main/ipynb/Wagner_Whitin_Economic_Lot_Size_in_PyOPL.ipynb) |
 | [Dantzig-Fulkerson-Johnson's Large Scale TSP](https://www.linkedin.com/pulse/dantzig-fulkerson-johnsons-large-scale-problem-roberto-rossi-pjxye/) | [![Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/gwr3n/pyopl/blob/main/ipynb/Dantzig_Fulkerson_Johnson_Large_Scale_TSP_in_PyOPL.ipynb) |
 
+### Benchmarks
+
+| Benchmark | Instances |
+| --- | --- |
+| [MIPLIB-PyOPL](https://github.com/gwr3n/MIPLIB-PyOPL) | 219 |
+
 ## PyOPL IME
 
 PyOPL includes [Rhetor](https://gwr3n.github.io/rhetor), a GenAI-first integrated modelling environment (IME) for creating, revising, solving, exporting, and versioning OPL models and data files.
