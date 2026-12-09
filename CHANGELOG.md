@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Browse and retrieve MIPLIB-PyOPL models under Remote exemplars in the Retrieve Exemplar dialog.
+
 ### Fixed
 
 - Show the selected few-shot exemplar filenames in GenAI output, not just the candidate count.
@@ -16,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Start exemplar folders collapsed and enlarge the download status text in Retrieve Exemplar.
 - Browse packaged and local models in expandable folders in Retrieve Exemplar.
 
 ### Removed

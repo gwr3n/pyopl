@@ -1,3 +1,4 @@
+import json
 import os
 import queue
 import subprocess
@@ -258,7 +259,8 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 tree_frame, description_frame = (content.grid_slaves(row=0, column=column)[0] for column in (0, 1))
                 tree = tree_frame.grid_slaves(row=0, column=0)[0]
                 self.assertEqual(app.style.lookup(tree.cget("style"), "fieldbackground"), colors["editor_bg"])
-                (source,) = tree.get_children()
+                source, remote = tree.get_children()
+                self.assertEqual(tree.item(remote, "text"), "Remote exemplars")
                 (routing,) = tree.get_children(source)
                 (fleet,) = tree.get_children(routing)
                 (model,) = tree.get_children(fleet)
@@ -266,14 +268,24 @@ class TestPyOPLIDETyping(unittest.TestCase):
                     [tree.item(row, "text") for row in (source, routing, fleet, model)],
                     ["Local exemplars", "Routing", "Fleet", "example"],
                 )
-                self.assertEqual(tree.selection(), (model,))
-                self.assertTrue(tree.item(routing, "open"))
+                self.assertEqual(tree.selection(), ())
+                self.assertFalse(tree.item(source, "open"))
+                self.assertFalse(tree.item(routing, "open"))
+                self.assertFalse(tree.item(remote, "open"))
+                status = exemplar_dialog.grid_slaves(row=3, column=0)[0]
+                self.assertEqual(pyopl_ide_bootstrap.tkfont.Font(font=status.cget("font")).actual("size"), 12)
                 # Map the dialog independently of the withdrawn test parent.
                 exemplar_dialog.transient("")
                 exemplar_dialog.deiconify()
                 exemplar_dialog.update_idletasks()
                 self.assertEqual(tree.yview()[0], 0)
                 self.assertTrue(tree.bbox(source, "#0"))
+                self.assertFalse(tree.bbox(model))
+                tree.item(source, open=True)
+                tree.item(routing, open=True)
+                tree.item(fleet, open=True)
+                tree.selection_set(model)
+                exemplar_dialog.update_idletasks()
                 self.assertTrue(tree.bbox(model, "#0"))
                 self.assertEqual(tree.bbox(routing, "#0")[0] - tree.bbox(source, "#0")[0], app.style.scaling.logical(10))
                 tree.item(routing, open=False)
@@ -283,6 +295,26 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 for widget in (tree_frame, description_frame.grid_slaves(row=0, column=0)[0]):
                     self.assertEqual(widget.cget("bg"), colors["editor_bg"])
                     self.assertEqual(widget.cget("highlightbackground"), colors["inset_border"])
+                (repository,) = tree.get_children(remote)
+                remote_model = {
+                    "name": "remote-model",
+                    "folders": ("Remote exemplars", "MIPLIB-PyOPL"),
+                    "description_url": "description",
+                }
+                with (
+                    mock.patch.object(pyopl_ide_bootstrap, "_miplib_exemplars", return_value=[remote_model]),
+                    mock.patch.object(pyopl_ide_bootstrap, "_remote_exemplar_read", return_value=b"Remote description"),
+                    mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
+                ):
+                    tree.item(remote, open=True)
+                    tree.focus(repository)
+                    tree.event_generate("<<TreeviewOpen>>")
+                    (remote_row,) = tree.get_children(repository)
+                    self.assertEqual(tree.item(remote_row, "text"), "remote-model")
+                    tree.selection_set(remote_row)
+                    tree.event_generate("<<TreeviewSelect>>")
+                    description_widget = description_frame.grid_slaves(row=0, column=0)[0]
+                    self.assertEqual(description_widget.get("1.0", "end-1c"), "Remote description")
             finally:
                 app._exemplar_search_cleanup(None)
 
@@ -863,6 +895,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
             style=mock.Mock(),
             theme_var=SimpleNamespace(get=lambda: "bootstrap-light"),
             interface_button_font="TkDefaultFont",
+            interface_font_family="Helvetica",
             _theme_palette=OPLIDE._theme_palette,
             _overlay_scrollbar=mock.Mock(),
         )
@@ -943,6 +976,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
             style=mock.Mock(),
             theme_var=SimpleNamespace(get=lambda: "bootstrap-light"),
             interface_button_font="TkDefaultFont",
+            interface_font_family="Helvetica",
             _theme_palette=OPLIDE._theme_palette,
             _overlay_scrollbar=mock.Mock(),
             _available_exemplars=lambda roots: [exemplar],
@@ -956,7 +990,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
         dialog.after.return_value = "poll-id"
         exemplar_list = mock.Mock()
         exemplar_list.get_children.return_value = ()
-        exemplar_list.insert.side_effect = ["source", "folder", "model"]
+        exemplar_list.insert.side_effect = ["source", "folder", "model", "remote", "repository", "placeholder"]
         exemplar_list.selection.return_value = ("folder",)
         worker = mock.Mock()
         with (
@@ -978,9 +1012,12 @@ class TestPyOPLIDETyping(unittest.TestCase):
             self.assertEqual(
                 exemplar_list.insert.call_args_list,
                 [
-                    mock.call("", "end", text="Local exemplars", open=True),
-                    mock.call("source", "end", text="Routing", open=True),
+                    mock.call("", "end", text="Local exemplars", open=False),
+                    mock.call("source", "end", text="Routing", open=False),
                     mock.call("folder", "end", text="fleet"),
+                    mock.call("", "end", text="Remote exemplars", open=False),
+                    mock.call("remote", "end", text="MIPLIB-PyOPL", open=False),
+                    mock.call("repository", "end", text="Expand to load"),
                 ],
             )
             button.call_args_list[0].kwargs["command"]()
@@ -1018,6 +1055,133 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 [entry["folders"] for entry in entries], [("Packaged exemplars", "routing", "fleet"), ("Local exemplars",)]
             )
             self.assertEqual(entries[1]["model_path"], local / "example" / "example.mod")
+
+    def test_remote_catalog_lists_complete_triplets_and_rejects_truncated_tree(self):
+        root = {"tree": [{"path": "PyOPL-models", "type": "tree", "sha": "abc"}]}
+        tree = {
+            "truncated": False,
+            "tree": [
+                {"path": path, "type": "blob"}
+                for path in (
+                    "a/a.md",
+                    "a/a.mod",
+                    "a/a.dat",
+                    "nested/b b/b b.md",
+                    "nested/b b/b b.mod",
+                    "nested/b b/b b.dat",
+                    "missing/missing.md",
+                    "GENERATION_STATISTICS.md",
+                )
+            ],
+        }
+        with mock.patch.object(
+            pyopl_ide_bootstrap, "_remote_exemplar_read", side_effect=[json.dumps(root).encode(), json.dumps(tree).encode()]
+        ):
+            entries = pyopl_ide_bootstrap._miplib_exemplars()
+        self.assertEqual([entry["name"] for entry in entries], ["a", "b b"])
+        self.assertEqual(entries[1]["folders"], ("Remote exemplars", "MIPLIB-PyOPL", "nested"))
+        self.assertTrue(entries[1]["data_url"].endswith("nested/b%20b/b%20b.dat"))
+        tree["truncated"] = True
+        with mock.patch.object(
+            pyopl_ide_bootstrap, "_remote_exemplar_read", side_effect=[json.dumps(root).encode(), json.dumps(tree).encode()]
+        ):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                pyopl_ide_bootstrap._miplib_exemplars()
+
+    def test_remote_exemplar_is_loaded_on_demand_and_download_failure_preserves_editors(self):
+        for outcome in ("success", "failure", "cancel", "decline"):
+            with self.subTest(outcome=outcome):
+                host = SimpleNamespace(
+                    _ensure_no_active_operation=lambda _action: True,
+                    _available_exemplars=lambda _roots: [],
+                    _exemplar_search_cleanup=None,
+                    style=mock.Mock(),
+                    theme_var=SimpleNamespace(get=lambda: "bootstrap-light"),
+                    interface_button_font="TkDefaultFont",
+                    interface_font_family="Helvetica",
+                    _theme_palette=OPLIDE._theme_palette,
+                    _overlay_scrollbar=mock.Mock(),
+                    _resolve_editor_replacement=mock.Mock(return_value=outcome != "decline"),
+                    _copy_exemplar_to_tmp=mock.Mock(return_value=("model.mod", "data.dat")),
+                    _open_model_path=mock.Mock(),
+                    _open_data_path=mock.Mock(),
+                    status_var=mock.Mock(),
+                )
+                remote = {
+                    "name": "a",
+                    "folders": ("Remote exemplars", "MIPLIB-PyOPL"),
+                    "description_url": "description",
+                    "model_url": "model",
+                    "data_url": "data",
+                }
+                tree = mock.Mock()
+                tree.get_children.return_value = ()
+                tree.insert.side_effect = ["remote", "repository", "placeholder", "loading", "model-row"]
+                tree.selection.return_value = ()
+                tree.focus.return_value = "repository"
+                dialog = mock.Mock()
+                worker = mock.Mock()
+
+                def read(url):
+                    if outcome == "failure" and url == "data":
+                        raise OSError("network error")
+                    return {"description": b"description text", "model": b"model bytes", "data": b"data bytes"}[url]
+
+                with (
+                    mock.patch.object(pyopl_ide_bootstrap.GenAIStrategyBase, "default_models_dirs", return_value=[]),
+                    mock.patch.object(pyopl_ide_bootstrap, "ExemplarRankingWorker", return_value=worker),
+                    mock.patch.object(pyopl_ide_bootstrap, "_miplib_exemplars", return_value=[remote]) as catalog,
+                    mock.patch.object(pyopl_ide_bootstrap, "_remote_exemplar_read", side_effect=read) as remote_read,
+                    mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
+                    mock.patch.object(pyopl_ide_bootstrap.tk, "Toplevel", return_value=dialog),
+                    mock.patch.object(pyopl_ide_bootstrap.tk, "StringVar", return_value=mock.Mock()),
+                    mock.patch.object(pyopl_ide_bootstrap.tk, "Frame"),
+                    mock.patch.object(pyopl_ide_bootstrap.tk, "Text"),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Treeview", return_value=tree),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Label"),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Entry"),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Frame"),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Scrollbar"),
+                    mock.patch.object(pyopl_ide_bootstrap.ttk, "Button", return_value=mock.Mock()) as buttons,
+                    mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as showerror,
+                ):
+                    OPLIDE.retrieve_exemplar(host)
+                    catalog.assert_not_called()
+                    bindings = {call.args[0]: call.args[1] for call in tree.bind.call_args_list}
+                    bindings["<<TreeviewOpen>>"]()
+                    catalog.assert_called_once()
+                    tree.selection.return_value = ("model-row",)
+                    bindings["<<TreeviewSelect>>"]()
+                    remote_read.assert_called_once_with("description")
+                    if outcome == "cancel":
+                        with mock.patch.object(pyopl_ide_bootstrap.threading, "Thread") as thread:
+                            buttons.call_args_list[0].kwargs["command"]()
+                            work = thread.call_args.kwargs["target"]
+                            host._exemplar_search_cleanup()
+                            work()
+                        host._copy_exemplar_to_tmp.assert_not_called()
+                        host._open_model_path.assert_not_called()
+                        dialog.destroy.assert_called_once()
+                    else:
+                        buttons.call_args_list[0].kwargs["command"]()
+                    if outcome == "failure":
+                        self.assertIn("network error", showerror.call_args.args[1])
+                        host._resolve_editor_replacement.assert_not_called()
+                        host._copy_exemplar_to_tmp.assert_not_called()
+                        host._open_model_path.assert_not_called()
+                        dialog.destroy.assert_not_called()
+                        host._exemplar_search_cleanup()
+                    elif outcome == "decline":
+                        host._resolve_editor_replacement.assert_called_once()
+                        host._copy_exemplar_to_tmp.assert_not_called()
+                        host._open_model_path.assert_not_called()
+                        dialog.destroy.assert_not_called()
+                        host._exemplar_search_cleanup()
+                    elif outcome == "success":
+                        host._copy_exemplar_to_tmp.assert_called_once_with(b"model bytes", b"data bytes", "a")
+                        host._open_model_path.assert_called_once_with("model.mod", confirm_changes=False)
+                        host._open_data_path.assert_called_once_with("data.dat", confirm_changes=False)
+                        dialog.destroy.assert_called_once()
 
     def test_file_menu_quit_entry_is_platform_appropriate(self):
         class FakeMenu:

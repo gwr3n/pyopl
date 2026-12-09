@@ -1906,6 +1906,12 @@ minimize x;
             self.assertEqual(source_model.read_text(encoding="utf-8"), "model")
             self.assertEqual(source_data.read_text(encoding="utf-8"), "data")
 
+    def test_copy_remote_exemplar_bytes_to_tmp(self):
+        with tempfile.TemporaryDirectory() as tmpdir, mock.patch.object(Path, "cwd", return_value=Path(tmpdir)):
+            model_path, data_path = OPLIDE._copy_exemplar_to_tmp(b"remote model", b"remote data", "fleet")
+            self.assertEqual(Path(model_path).read_bytes(), b"remote model")
+            self.assertEqual(Path(data_path).read_bytes(), b"remote data")
+
     def test_copy_exemplar_to_tmp_does_not_overwrite_existing_destination(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)

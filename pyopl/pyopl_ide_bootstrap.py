@@ -23,12 +23,15 @@ import webbrowser
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib.resources import files
+from io import BytesIO
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from multiprocessing.synchronize import Event as ProcessEvent
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable, Literal, Optional, Protocol, cast
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 import ttkbootstrap as tb
 from platformdirs import user_config_dir
@@ -73,6 +76,45 @@ CONFIG_FILENAME = "settings.json"
 _LIGHT_THEME = "bootstrap-light"
 _DARK_THEME = "bootstrap-dark"
 _SESSION_ARTIFACT_UNSET = object()
+_MIPLIB_API = "https://api.github.com/repos/gwr3n/MIPLIB-PyOPL"
+_MIPLIB_RAW = "https://raw.githubusercontent.com/gwr3n/MIPLIB-PyOPL/main/PyOPL-models/"
+
+
+def _remote_exemplar_read(url: str) -> bytes:
+    request = Request(url, headers={"User-Agent": "Rhetor", "Accept": "application/vnd.github+json"})
+    with urlopen(request, timeout=30) as response:
+        return response.read()
+
+
+def _miplib_exemplars() -> list[dict[str, Any]]:
+    root = json.loads(_remote_exemplar_read(f"{_MIPLIB_API}/git/trees/main"))
+    tree = next((item for item in root["tree"] if item["path"] == "PyOPL-models" and item["type"] == "tree"), None)
+    if tree is None:
+        raise ValueError("The remote repository has no PyOPL-models folder.")
+    contents = json.loads(_remote_exemplar_read(f"{_MIPLIB_API}/git/trees/{tree['sha']}?recursive=1"))
+    if contents.get("truncated"):
+        raise ValueError("The remote model listing is incomplete.")
+    paths = {item["path"] for item in contents["tree"] if item["type"] == "blob"}
+    exemplars = []
+    for path in sorted(paths, key=str.casefold):
+        if not path.endswith(".md") or "/" not in path:
+            continue
+        prefix = path[:-3]
+        if f"{prefix}.mod" not in paths or f"{prefix}.dat" not in paths:
+            continue
+        folder, name = prefix.rsplit("/", 1)
+        base = _MIPLIB_RAW + quote(prefix, safe="/")
+        exemplars.append(
+            {
+                "name": name,
+                "folders": ("Remote exemplars", "MIPLIB-PyOPL", *folder.split("/")[:-1]),
+                "description_url": f"{base}.md",
+                "model_url": f"{base}.mod",
+                "data_url": f"{base}.dat",
+            }
+        )
+    return exemplars
+
 
 # Pillow (optional) for window icon
 PILImage: Optional[Any]
@@ -4701,7 +4743,7 @@ class OPLIDE(TkinterDnD.Tk):
         return sorted(exemplars.values(), key=lambda exemplar: str(exemplar["name"]).casefold())
 
     def retrieve_exemplar(self) -> None:
-        """Show searchable packaged and local exemplars and load the selected pair."""
+        """Browse exemplars and load the selected model and data pair."""
         if not self._ensure_no_active_operation("Retrieve Exemplar"):
             return
         if self._exemplar_search_cleanup is not None:
@@ -4827,16 +4869,76 @@ class OPLIDE(TkinterDnD.Tk):
         description_text.configure(yscrollcommand=description_scrollbar.set)
         self._overlay_scrollbar(description_text, description_scrollbar)
         empty_var = tk.StringVar()
-        ttk.Label(dialog, textvariable=empty_var, style="SidebarSubtle.TLabel").grid(
+        ttk.Label(dialog, textvariable=empty_var, style="SidebarSubtle.TLabel", font=(self.interface_font_family, 12)).grid(
             row=3, column=0, sticky="w", padx=12, pady=4
         )
 
         search = _ExemplarSearchState(ExemplarRankingWorker(models_dirs), exemplars)
         visible_exemplars: dict[str, dict[str, Any]] = {}
+        remote_entries: Optional[list[dict[str, Any]]] = None
+        remote_repository = ""
+        remote_loading = False
+        remote_busy = False
+        remote_after_id: Optional[str] = None
+        remote_pending = 0
+        remote_results: queue.Queue[tuple[Callable[..., None], Any, Optional[Exception]]] = queue.Queue()
+
+        def poll_remote() -> None:
+            nonlocal remote_after_id, remote_pending
+            remote_after_id = None
+            if search.closed:
+                return
+            try:
+                callback, result, error = remote_results.get_nowait()
+            except queue.Empty:
+                remote_after_id = dialog.after(50, poll_remote)
+                return
+            remote_pending -= 1
+            callback(result, error)
+            if remote_pending and remote_after_id is None and not search.closed:
+                remote_after_id = dialog.after(50, poll_remote)
+
+        def start_remote(work: Callable[[], Any], callback: Callable[..., None]) -> None:
+            nonlocal remote_pending
+
+            def run() -> None:
+                try:
+                    remote_results.put((callback, work(), None))
+                except Exception as exc:
+                    remote_results.put((callback, None, exc))
+
+            remote_pending += 1
+            try:
+                threading.Thread(target=run, daemon=True).start()
+            except RuntimeError as exc:
+                remote_pending -= 1
+                callback(None, exc)
+                return
+            if remote_after_id is None:
+                poll_remote()
+
+        def populate_remote() -> None:
+            if not remote_repository or remote_entries is None:
+                return
+            exemplar_list.delete(*exemplar_list.get_children(remote_repository))
+            folders: dict[tuple[str, ...], str] = {(): remote_repository}
+            for exemplar in remote_entries:
+                folder_path: tuple[str, ...] = ()
+                for name in exemplar["folders"][2:]:
+                    parent = folders[folder_path]
+                    folder_path += (name,)
+                    if folder_path not in folders:
+                        folders[folder_path] = exemplar_list.insert(parent, tk.END, text=name)
+                row = exemplar_list.insert(folders[folder_path], tk.END, text=exemplar["name"])
+                visible_exemplars[row] = exemplar
+            if not remote_entries:
+                exemplar_list.insert(remote_repository, tk.END, text="No complete exemplars.")
 
         def show_entries(entries: list[dict[str, Any]], *, browse: bool = False) -> None:
+            nonlocal remote_repository
             exemplar_list.delete(*exemplar_list.get_children())
             visible_exemplars.clear()
+            remote_repository = ""
             folders: dict[tuple[str, ...], str] = {}
             for exemplar in entries:
                 parent = ""
@@ -4844,18 +4946,23 @@ class OPLIDE(TkinterDnD.Tk):
                 for name in exemplar["folders"] if browse else ():
                     folder_path += (name,)
                     if folder_path not in folders:
-                        folders[folder_path] = exemplar_list.insert(
-                            parent, tk.END, text=name, open=not parent or not visible_exemplars
-                        )
+                        folders[folder_path] = exemplar_list.insert(parent, tk.END, text=name, open=False)
                     parent = folders[folder_path]
                 row = exemplar_list.insert(parent, tk.END, text=str(exemplar["name"]))
                 visible_exemplars[row] = exemplar
-            empty_var.set("No matching exemplars." if not entries else "")
-            if visible_exemplars:
+            if browse:
+                remote_root = exemplar_list.insert("", tk.END, text="Remote exemplars", open=False)
+                remote_repository = exemplar_list.insert(remote_root, tk.END, text="MIPLIB-PyOPL", open=False)
+                if remote_entries is None:
+                    exemplar_list.insert(remote_repository, tk.END, text="Expand to load")
+                else:
+                    populate_remote()
+            empty_var.set("No matching exemplars." if not entries and not browse else "")
+            if visible_exemplars and not browse:
                 first_row = next(iter(visible_exemplars))
                 exemplar_list.selection_set(first_row)
                 exemplar_list.focus(first_row)
-                exemplar_list.yview_moveto(0)
+            exemplar_list.yview_moveto(0)
             update_description()
 
         def selected_exemplar() -> Optional[dict[str, Any]]:
@@ -4864,18 +4971,61 @@ class OPLIDE(TkinterDnD.Tk):
 
         def update_description(_event: Any = None) -> None:
             exemplar = selected_exemplar()
-            retrieve_button.state(["!disabled" if exemplar is not None else "disabled"])
+            retrieve_button.state(["!disabled" if exemplar is not None and not remote_busy else "disabled"])
             description = ""
             if exemplar is not None:
-                description_path = Path(exemplar["description_path"])
-                try:
-                    description = description_path.read_text(encoding="utf-8")
-                except (OSError, UnicodeError):
-                    logging.getLogger(__name__).debug("Unable to read exemplar description: %s", description_path)
+                if "description_url" in exemplar:
+                    description = exemplar.get("description", "Loading description...")
+                    if "description" not in exemplar and not exemplar.get("description_loading"):
+                        exemplar["description_loading"] = True
+
+                        def description_ready(result: Any, error: Optional[Exception]) -> None:
+                            exemplar.pop("description_loading", None)
+                            if error is not None:
+                                logging.getLogger(__name__).warning("Failed to load remote exemplar description: %s", error)
+                                exemplar["description"] = f"Failed to load description: {error}"
+                            else:
+                                exemplar["description"] = result
+                            if selected_exemplar() is exemplar:
+                                update_description()
+
+                        start_remote(
+                            lambda: _remote_exemplar_read(exemplar["description_url"]).decode("utf-8"), description_ready
+                        )
+                        description = exemplar.get("description", description)
+                else:
+                    description_path = Path(exemplar["description_path"])
+                    try:
+                        description = description_path.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError):
+                        logging.getLogger(__name__).debug("Unable to read exemplar description: %s", description_path)
             description_text.configure(state="normal")
             description_text.delete("1.0", tk.END)
             description_text.insert("1.0", description)
             description_text.configure(state="disabled")
+
+        def open_remote(_event: Any = None) -> None:
+            nonlocal remote_loading
+            if exemplar_list.focus() != remote_repository or remote_entries is not None or remote_loading:
+                return
+            remote_loading = True
+            exemplar_list.delete(*exemplar_list.get_children(remote_repository))
+            exemplar_list.insert(remote_repository, tk.END, text="Loading...")
+
+            def catalog_ready(result: Any, error: Optional[Exception]) -> None:
+                nonlocal remote_loading, remote_entries
+                remote_loading = False
+                if error is not None:
+                    logging.getLogger(__name__).warning("Failed to load remote exemplars: %s", error)
+                    if remote_repository:
+                        exemplar_list.delete(*exemplar_list.get_children(remote_repository))
+                        exemplar_list.insert(remote_repository, tk.END, text="Collapse and expand to retry")
+                    messagebox.showerror("Retrieve Exemplar", f"Failed to load remote exemplars:\n{error}", parent=dialog)
+                    return
+                remote_entries = result
+                populate_remote()
+
+            start_remote(_miplib_exemplars, catalog_ready)
 
         def poll_search() -> None:
             if search.closed:
@@ -4929,23 +5079,49 @@ class OPLIDE(TkinterDnD.Tk):
             return None
 
         def retrieve(_event: Any = None) -> None:
+            nonlocal remote_busy
             exemplar = selected_exemplar()
-            if search.closed or exemplar is None:
+            if search.closed or exemplar is None or remote_busy:
                 return
-            if not self._resolve_editor_replacement("Retrieve Exemplar", model=True, data=True):
+            if "model_url" not in exemplar and not self._resolve_editor_replacement(
+                "Retrieve Exemplar", model=True, data=True
+            ):
                 return
-            try:
-                model_path, data_path = self._copy_exemplar_to_tmp(
-                    Path(exemplar["model_path"]), Path(exemplar["data_path"]), str(exemplar["name"])
+
+            def finish_retrieve(sources: Any, error: Optional[Exception]) -> None:
+                nonlocal remote_busy
+                remote_busy = False
+                empty_var.set("")
+                update_description()
+                if error is not None:
+                    logging.getLogger(__name__).warning("Failed to download exemplar: %s", error)
+                    messagebox.showerror("Retrieve Exemplar", f"Failed to download exemplar:\n{error}", parent=dialog)
+                    return
+                if "model_url" in exemplar and not self._resolve_editor_replacement(
+                    "Retrieve Exemplar", model=True, data=True
+                ):
+                    return
+                try:
+                    model_path, data_path = self._copy_exemplar_to_tmp(sources[0], sources[1], str(exemplar["name"]))
+                except (OSError, UnicodeError) as exc:
+                    logging.getLogger(__name__).exception("Failed to retrieve exemplar")
+                    messagebox.showerror("Retrieve Exemplar", f"Failed to copy exemplar:\n{exc}", parent=dialog)
+                    return
+                self._open_model_path(model_path, confirm_changes=False)
+                self._open_data_path(data_path, confirm_changes=False)
+                self.status_var.set(f"Retrieved exemplar: {exemplar['name']}")
+                close_dialog()
+
+            if "model_url" in exemplar:
+                remote_busy = True
+                retrieve_button.state(["disabled"])
+                empty_var.set("Downloading exemplar...")
+                start_remote(
+                    lambda: (_remote_exemplar_read(exemplar["model_url"]), _remote_exemplar_read(exemplar["data_url"])),
+                    finish_retrieve,
                 )
-            except (OSError, UnicodeError) as exc:
-                logging.getLogger(__name__).exception("Failed to retrieve exemplar")
-                messagebox.showerror("Retrieve Exemplar", f"Failed to copy exemplar:\n{exc}", parent=dialog)
                 return
-            self._open_model_path(model_path, confirm_changes=False)
-            self._open_data_path(data_path, confirm_changes=False)
-            self.status_var.set(f"Retrieved exemplar: {exemplar['name']}")
-            close_dialog()
+            finish_retrieve((Path(exemplar["model_path"]), Path(exemplar["data_path"])), None)
 
         def retrieve_on_double_click(event: tk.Event) -> Optional[str]:
             row = exemplar_list.identify_row(event.y)
@@ -4959,6 +5135,8 @@ class OPLIDE(TkinterDnD.Tk):
             if search.closed:
                 return
             search.close(dialog)
+            if remote_after_id is not None:
+                dialog.after_cancel(remote_after_id)
             if self._exemplar_search_cleanup is close_dialog:
                 self._exemplar_search_cleanup = None
             dialog.destroy()
@@ -4979,6 +5157,7 @@ class OPLIDE(TkinterDnD.Tk):
         search_entry.bind("<<Paste>>", on_search_paste)
         search_entry.bind("<<Cut>>", on_search_cut)
         exemplar_list.bind("<<TreeviewSelect>>", update_description)
+        exemplar_list.bind("<<TreeviewOpen>>", open_remote)
         exemplar_list.bind("<Double-Button-1>", retrieve_on_double_click)
         dialog.bind("<Return>", retrieve)
         dialog.bind("<Escape>", close_dialog)
@@ -5007,7 +5186,7 @@ class OPLIDE(TkinterDnD.Tk):
         return model_path, data_path
 
     @staticmethod
-    def _copy_exemplar_to_tmp(model_source: Path, data_source: Path, exemplar_name: str) -> tuple[str, str]:
+    def _copy_exemplar_to_tmp(model_source: Path | bytes, data_source: Path | bytes, exemplar_name: str) -> tuple[str, str]:
         tmp_dir = Path.cwd() / "tmp"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         safe_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -5017,7 +5196,10 @@ class OPLIDE(TkinterDnD.Tk):
         created: list[Path] = []
         try:
             for source, target in ((model_source, model_path), (data_source, data_path)):
-                with source.open("rb") as source_file, target.open("xb") as target_file:
+                with (
+                    source.open("rb") if isinstance(source, Path) else BytesIO(source) as source_file,
+                    target.open("xb") as target_file,
+                ):
                     created.append(target)
                     shutil.copyfileobj(source_file, target_file)
         except Exception:
