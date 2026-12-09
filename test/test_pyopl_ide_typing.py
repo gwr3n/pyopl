@@ -18,6 +18,7 @@ from unittest import mock
 
 # Import should not fail regardless of Pillow availability
 from pyopl import pyopl_ide_bootstrap
+from pyopl.genai import exemplar_distillation
 from pyopl.import_model import convert_file
 from pyopl.pyopl_ide_bootstrap import OPLIDE
 from pyopl.semantic_error import SemanticError
@@ -1698,13 +1699,16 @@ class TestPyOPLIDETyping(unittest.TestCase):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             session_path = root / ".pyopl_session"
+            full_model = "m" * (32 * 1024) + " model tail"
+            data_prefix = "x" * (32 * 1024 - 1)
+            full_data = data_prefix + "\u00e9 omitted data\n"
 
             def save_session():
-                session_path.write_text('{"complete": true}\n', encoding="utf-8")
+                session_path.write_text("private session context", encoding="utf-8")
 
             dummy = SimpleNamespace(
-                model_text=DummyText("model content\n"),
-                data_text=DummyText("data content\n"),
+                model_text=DummyText(full_model),
+                data_text=DummyText(full_data),
                 status_var=mock.Mock(),
                 _save_session=save_session,
                 _session_file_path=lambda: str(session_path),
@@ -1725,29 +1729,34 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 after=lambda _delay, callback, *args: callback(*args),
             )
 
+            strategy = exemplar_distillation._STRATEGY
             with (
                 mock.patch.object(Path, "cwd", return_value=root),
                 mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as showerror,
+                mock.patch.object(strategy, "gather_few_shots", return_value=[]) as gather,
                 mock.patch.object(
-                    pyopl_ide_bootstrap,
-                    "distill_exemplar_description",
+                    strategy,
+                    "llm_generate_text",
                     return_value="Generated fleet assignment problem.",
-                ) as distill,
+                ) as generate,
                 mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
             ):
                 OPLIDE.save_exemplar(dummy)
 
             exemplar = root / "opl_models" / "fleet"
-            self.assertEqual((exemplar / "fleet.mod").read_text(encoding="utf-8"), "model content\n")
-            self.assertEqual((exemplar / "fleet.dat").read_text(encoding="utf-8"), "data content\n")
+            self.assertEqual((exemplar / "fleet.mod").read_text(encoding="utf-8"), full_model)
+            self.assertEqual((exemplar / "fleet.dat").read_text(encoding="utf-8"), full_data)
             self.assertEqual((exemplar / "fleet.md").read_text(encoding="utf-8"), "Reviewed fleet assignment problem.")
-            distill.assert_called_once_with(
-                model="model content\n",
-                data="data content\n",
-                source_session='{"complete": true}\n',
-                provider="openai",
-                model_name="test-model",
-            )
+            prompt = generate.call_args.kwargs["input_text"]
+            prompt_model = prompt.split("<current_model>\n", 1)[1].split("\n</current_model>", 1)[0]
+            self.assertTrue(prompt_model == full_model, "Model content must not be truncated")
+            prompt_data = prompt.split("<current_data>\n", 1)[1].split("\n</current_data>", 1)[0]
+            self.assertTrue(prompt_data == data_prefix, "The UTF-8 prefix must end before the split character")
+            self.assertIn("current data is truncated", prompt)
+            self.assertNotIn("omitted data", prompt)
+            self.assertNotIn("private session context", prompt)
+            self.assertNotIn("<current_session>", prompt)
+            self.assertTrue(gather.call_args.args[0] == f"{full_model}\n\n{data_prefix}", "Retrieval must use capped data")
             showerror.assert_not_called()
             dummy._ask_short_text.assert_called_once_with("Save Exemplar", "Exemplar name", placeholder=True)
             self.assertEqual(dummy.status_var.set.call_args_list[-1], mock.call(f"Saved exemplar to {exemplar.resolve()}"))
@@ -1757,14 +1766,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
             root = Path(tmpdir)
             existing = root / "opl_models" / "existing"
             existing.mkdir(parents=True)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("session", encoding="utf-8")
             dummy = SimpleNamespace(
                 model_text=SimpleNamespace(get=lambda *_args: "model"),
                 data_text=SimpleNamespace(get=lambda *_args: "data"),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _validate_exemplar_draft=OPLIDE._validate_exemplar_draft,
                 _write_exemplar=OPLIDE._write_exemplar,
@@ -1796,14 +1802,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_save_exemplar_cancelled_review_writes_nothing(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("session", encoding="utf-8")
             dummy = SimpleNamespace(
                 model_text=SimpleNamespace(get=lambda *_args: "model"),
                 data_text=SimpleNamespace(get=lambda *_args: ""),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _validate_exemplar_draft=OPLIDE._validate_exemplar_draft,
                 _write_exemplar=mock.Mock(),
@@ -1848,14 +1851,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_save_exemplar_distillation_failure_writes_nothing(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("session", encoding="utf-8")
             dummy = SimpleNamespace(
                 model_text=SimpleNamespace(get=lambda *_args: "model"),
                 data_text=SimpleNamespace(get=lambda *_args: "data"),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _write_exemplar=mock.Mock(),
                 _ask_short_text=mock.Mock(return_value="failed"),
@@ -1883,8 +1883,6 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_save_exemplar_revalidates_destination_after_review(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("session", encoding="utf-8")
 
             def create_competing_destination(draft, models_root):
                 (models_root / draft.name).mkdir(parents=True)
@@ -1895,7 +1893,6 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 data_text=SimpleNamespace(get=lambda *_args: "data"),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _validate_exemplar_draft=OPLIDE._validate_exemplar_draft,
                 _write_exemplar=mock.Mock(),
@@ -1921,15 +1918,12 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_save_exemplar_returns_before_distillation_runs(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("session", encoding="utf-8")
             worker = mock.Mock()
             dummy = SimpleNamespace(
                 model_text=SimpleNamespace(get=lambda *_args: "model"),
                 data_text=SimpleNamespace(get=lambda *_args: "data"),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _ask_short_text=mock.Mock(return_value="async"),
                 _exemplar_save_state=pyopl_ide_bootstrap._ExemplarSaveState(),
@@ -1960,14 +1954,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_save_exemplar_snapshots_inputs_and_blocks_duplicate_preparation(self):
         with TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            session_path = root / ".pyopl_session"
-            session_path.write_text("original session", encoding="utf-8")
             host = SimpleNamespace(
                 model_text=SimpleNamespace(get=lambda *_args: "original model"),
                 data_text=SimpleNamespace(get=lambda *_args: "original data"),
                 status_var=mock.Mock(),
                 _save_session=mock.Mock(),
-                _session_file_path=lambda: str(session_path),
                 _resolve_exemplar_destination=OPLIDE._resolve_exemplar_destination,
                 _ask_short_text=mock.Mock(return_value="fleet"),
                 _review_exemplar_draft=mock.Mock(return_value=None),
@@ -1988,7 +1979,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 OPLIDE.save_exemplar(host)
                 host.genai_provider, host.genai_model = "other-provider", "other-model"
                 host.model_text.get = lambda *_args: "changed model"
-                session_path.write_text("changed session", encoding="utf-8")
+                host.data_text.get = lambda *_args: "changed data"
                 thread_cls.call_args.kwargs["target"]()
 
             showinfo.assert_called_once()
@@ -1997,7 +1988,6 @@ class TestPyOPLIDETyping(unittest.TestCase):
             distill.assert_called_once_with(
                 model="original model",
                 data="original data",
-                source_session="original session",
                 provider="openai",
                 model_name="first-model",
             )
@@ -2038,7 +2028,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
         self.assertTrue(state.cancel_requested)
         host.genai_submit_label_var.set.assert_called_with("Generate")
         host.genai_submit_button.configure.assert_called_with(command=host._submit_genai_request, state="normal")
-        draft = pyopl_ide_bootstrap.ExemplarDraft("name", "model", "data", "description", "session")
+        draft = pyopl_ide_bootstrap.ExemplarDraft("name", "model", "data", "description")
         OPLIDE._finish_exemplar_preparation(host, draft, Path("/tmp/opl_models"))
         host._review_exemplar_draft.assert_not_called()
         self.assertFalse(state.pending)
@@ -2054,7 +2044,7 @@ class TestPyOPLIDETyping(unittest.TestCase):
     def test_exemplar_preparation_completion_after_shutdown_skips_review(self):
         state = pyopl_ide_bootstrap._ExemplarSaveState(pending=True, closed=True)
         host = SimpleNamespace(_exemplar_save_state=state, _review_exemplar_draft=mock.Mock())
-        draft = pyopl_ide_bootstrap.ExemplarDraft("name", "model", "data", "description", "session")
+        draft = pyopl_ide_bootstrap.ExemplarDraft("name", "model", "data", "description")
 
         OPLIDE._finish_exemplar_preparation(host, draft, Path("/tmp/opl_models"))
 
@@ -2067,7 +2057,6 @@ class TestPyOPLIDETyping(unittest.TestCase):
             model="original model",
             data="original data",
             description="generated description",
-            source_session="session",
         )
 
         reviewed = OPLIDE._with_reviewed_exemplar_description(draft, "edited description")

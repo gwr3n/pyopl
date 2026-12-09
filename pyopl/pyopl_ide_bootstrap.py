@@ -1572,7 +1572,6 @@ class _ExemplarPreparation:
     name: str
     model: str
     data: str
-    source_session: str
     provider: str
     model_name: str
 
@@ -1580,11 +1579,10 @@ class _ExemplarPreparation:
         description = distill_exemplar_description(
             model=self.model,
             data=self.data,
-            source_session=self.source_session,
             provider=self.provider,
             model_name=self.model_name,
         )
-        return ExemplarDraft(self.name, self.model, self.data, description, self.source_session)
+        return ExemplarDraft(self.name, self.model, self.data, description)
 
 
 @dataclass
@@ -7392,7 +7390,7 @@ class OPLIDE(TkinterDnD.Tk):
         return result["draft"]
 
     def save_exemplar(self) -> None:
-        """Distill and review the current session before saving a local RAG exemplar."""
+        """Distill and review the editor contents before saving a local RAG exemplar."""
         if self._exemplar_save_state.pending:
             messagebox.showinfo(
                 "Save Exemplar",
@@ -7432,8 +7430,6 @@ class OPLIDE(TkinterDnD.Tk):
 
         try:
             self._save_session()
-            session_path = Path(self._session_file_path())
-            source_session = session_path.read_text(encoding="utf-8")
             model = self.model_text.get("1.0", "end-1c")
             data = self.data_text.get("1.0", "end-1c")
             self.status_var.set("Generating exemplar description...")
@@ -7444,7 +7440,7 @@ class OPLIDE(TkinterDnD.Tk):
             messagebox.showerror("Save Exemplar", f"Failed to save exemplar:\n{detail}", parent=self)
             return
 
-        request = _ExemplarPreparation(file_stem, model, data, source_session, provider, model_name)
+        request = _ExemplarPreparation(file_stem, model, data, provider, model_name)
 
         def prepare_draft() -> None:
             if self._exemplar_save_state.closed:

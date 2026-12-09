@@ -824,9 +824,9 @@ To enable GenAI features, set at least one of the following environment variable
 
 ### Saving reviewed exemplars
 
-In the IDE, **File > Save Exemplar...** uses the selected GenAI provider and model to distill the current session, model, and data into a concise problem description. Three retrieved exemplar triplets are supplied as style references when available.
+In the IDE, **File > Save Exemplar...** uses the selected GenAI provider and model to distill the full model and up to the first 32 KiB of UTF-8 data into a concise problem description. The IDE session is not sent. Three retrieved exemplar triplets are supplied as style references when available.
 
-The proposed description opens in an editable review tab. The Model and Data tabs provide syntax-highlighted, read-only previews of the exact content that will be saved. Nothing is written until **Accept & Save** is selected; cancelling, closing the window, or pressing Escape discards the draft. The saved `.md` contains the reviewed problem description rather than the raw session transcript.
+The proposed description opens in an editable review tab. The Model and Data tabs provide syntax-highlighted, read-only previews of the full content that will be saved locally. No exemplar files are written until **Accept & Save** is selected; cancelling, closing the window, or pressing Escape discards the draft. The saved `.md` contains the reviewed problem description rather than the raw session transcript.
 
 Typical usage (Python):
 ```python

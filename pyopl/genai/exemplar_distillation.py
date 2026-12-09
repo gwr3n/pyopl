@@ -18,7 +18,6 @@ class ExemplarDraft:
     model: str
     data: str
     description: str
-    source_session: str
 
     def with_reviewed_content(self, *, description: str, model: str, data: str) -> "ExemplarDraft":
         return replace(self, description=description, model=model, data=data)
@@ -28,22 +27,23 @@ def build_distillation_prompt(
     *,
     model: str,
     data: str,
-    source_session: str,
     examples: Sequence[dict[str, str]],
+    data_truncated: bool = False,
 ) -> str:
     few_shots = _STRATEGY.render_few_shots_section(list(examples))
+    data_note = "The current data is truncated; do not assume it is complete.\n\n" if data_truncated else ""
     return (
         "Write only a concise plain-text description of the current optimization problem.\n"
         "Describe the decisions, constraints, objective, and input data. "
-        "Do not reproduce OPL syntax or mention the session, an LLM, examples, or prompting. "
+        "Do not reproduce OPL syntax or mention an LLM, examples, or prompting. "
         "Do not include information about the optimal solution or its value. "
         "Generalize implementation-specific names where practical. "
         f"Keep the response within {DESCRIPTION_MAX_CHARS} characters.\n\n"
         f"<current_model>\n{model}\n</current_model>\n\n"
         f"<current_data>\n{data}\n</current_data>\n\n"
-        f"<current_session>\n{source_session}\n</current_session>\n\n"
+        f"{data_note}"
         "The examples below are style references only. Do not copy their problem details or let "
-        "them change the meaning of the current model, data, and session information.\n\n"
+        "them change the meaning of the current model and data.\n\n"
         f"{few_shots}"
     )
 
@@ -69,7 +69,6 @@ def distill_exemplar_description(
     *,
     model: str,
     data: str,
-    source_session: str,
     provider: str,
     model_name: str,
     models_dir: Optional[str | Path] = None,
@@ -81,7 +80,11 @@ def distill_exemplar_description(
     except ValueError as exc:
         raise ValueError(f"Unsupported GenAI provider: {provider}") from exc
 
-    retrieval_query = "\n\n".join(part for part in (source_session, model, data) if part.strip())
+    data_limit = _STRATEGY.FEW_SHOT_MAX_DATA_BYTES
+    data_bytes = data[: data_limit + 1].encode("utf-8")
+    data_truncated = len(data_bytes) > data_limit
+    prompt_data = data_bytes[:data_limit].decode("utf-8", errors="ignore") if data_truncated else data
+    retrieval_query = "\n\n".join(part for part in (model, prompt_data) if part.strip())
     examples = _STRATEGY.gather_few_shots(
         retrieval_query,
         k=FEW_SHOT_COUNT,
@@ -96,9 +99,9 @@ def distill_exemplar_description(
 
     prompt = build_distillation_prompt(
         model=model,
-        data=data,
-        source_session=source_session,
+        data=prompt_data,
         examples=examples,
+        data_truncated=data_truncated,
     )
     response = _STRATEGY.llm_generate_text(
         provider=selected_provider,

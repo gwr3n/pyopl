@@ -12,13 +12,11 @@ class TestExemplarDistillation(unittest.TestCase):
             model="old model",
             data="old data",
             description="old description",
-            source_session="session",
         )
 
         reviewed = draft.with_reviewed_content(description="new description", model="new model", data="new data")
 
         self.assertEqual(reviewed.name, "name")
-        self.assertEqual(reviewed.source_session, "session")
         self.assertEqual(reviewed.description, "new description")
         self.assertEqual(reviewed.model, "new model")
         self.assertEqual(reviewed.data, "new data")
@@ -32,7 +30,6 @@ class TestExemplarDistillation(unittest.TestCase):
         prompt = exemplar_distillation.build_distillation_prompt(
             model="current model",
             data="current data",
-            source_session="current session",
             examples=examples,
         )
 
@@ -40,7 +37,7 @@ class TestExemplarDistillation(unittest.TestCase):
         self.assertIn("style references only", prompt)
         self.assertIn("<current_model>\ncurrent model", prompt)
         self.assertIn("<current_data>\ncurrent data", prompt)
-        self.assertIn("<current_session>\ncurrent session", prompt)
+        self.assertNotIn("truncated", prompt)
 
     def test_distillation_retrieves_three_examples_and_normalizes_response(self):
         examples = [{"description": "d", "model": "m", "data": "x"}] * 3
@@ -54,15 +51,17 @@ class TestExemplarDistillation(unittest.TestCase):
         ):
             result = exemplar_distillation.distill_exemplar_description(
                 model="model",
-                data="data",
-                source_session="session",
+                data="\u00e9" * (16 * 1024),
                 provider="openai",
                 model_name="test-model",
             )
 
         self.assertEqual(result, "Assign crews while minimizing cost.")
         self.assertEqual(gather.call_args.kwargs["k"], 3)
-        self.assertIn("<current_session>\nsession", generate.call_args.kwargs["input_text"])
+        prompt = generate.call_args.kwargs["input_text"]
+        prompt_data = prompt.split("<current_data>\n", 1)[1].split("\n</current_data>", 1)[0]
+        self.assertTrue(prompt_data == "\u00e9" * (16 * 1024), "Data at the byte limit must be preserved")
+        self.assertNotIn("truncated", prompt)
 
     def test_normalize_description_removes_headers_and_truncates(self):
         response = " \n```MARKDOWN\nProblem Description: Assign items to bins.\n``` \n"
@@ -82,14 +81,13 @@ class TestExemplarDistillation(unittest.TestCase):
             exemplar_distillation.distill_exemplar_description(
                 model="model",
                 data="data",
-                source_session="session",
                 provider=" OPENAI ",
                 model_name="test-model",
                 models_dir=Path("models"),
                 progress=progress_messages.append,
             )
 
-        self.assertEqual(gather.call_args.args[0], "session\n\nmodel\n\ndata")
+        self.assertEqual(gather.call_args.args[0], "model\n\ndata")
         self.assertEqual(gather.call_args.kwargs["k"], 3)
         self.assertEqual(gather.call_args.kwargs["models_dir"], Path("models"))
         self.assertTrue(any("using 0 of 3" in message for message in progress_messages))
@@ -105,7 +103,6 @@ class TestExemplarDistillation(unittest.TestCase):
             result = exemplar_distillation.distill_exemplar_description(
                 model="model",
                 data="data",
-                source_session="session",
                 provider="openai",
                 model_name="test-model",
             )
@@ -117,7 +114,6 @@ class TestExemplarDistillation(unittest.TestCase):
             exemplar_distillation.distill_exemplar_description(
                 model="model",
                 data="data",
-                source_session="session",
                 provider="unknown",
                 model_name="test-model",
             )

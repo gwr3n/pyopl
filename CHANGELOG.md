@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Limit the current data sent by Save Exemplar to 32 KiB and omit IDE session context while still saving the full data locally.
+
 ### Changed
 
 - Center the Generate and Ask selectors between the top of the Rhetor sidebar and the prompt, which aligns with the inner Model and Data text boxes.
