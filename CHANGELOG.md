@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+### Fixed
+
+### Changed
+
+### Removed
+
+## [v2.11.0] - 2026-12-09
+
+### Added
+
 - Browse and retrieve MIPLIB-PyOPL models under Remote exemplars in the Retrieve Exemplar dialog.
 
 ### Fixed
