@@ -259,7 +259,7 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             host._model_editor_state = pyopl_ide_bootstrap._EditorBufferState()
             host._ensure_no_active_operation.return_value = True
             host.solver.get.return_value = "highs"
-            host._export_large_model.side_effect = lambda *args: OPLIDE._export_large_model(host, *args)
+            host._export_model_with_progress.side_effect = lambda *args: OPLIDE._export_model_with_progress(host, *args)
             host._write_editor_chunks.side_effect = lambda *args, **kwargs: OPLIDE._write_editor_chunks(host, *args, **kwargs)
             dialog = mock.Mock()
             host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), mock.Mock())
@@ -301,7 +301,7 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             stop_button = mock.Mock()
             host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), stop_button)
 
-            OPLIDE._export_large_model(host, str(destination), "highs", "minimize 0;", None)
+            OPLIDE._export_model_with_progress(host, str(destination), "highs", "minimize 0;", None)
             dialog.after.call_args.args[1]()
             stop_button.config.call_args.kwargs["command"]()
 
@@ -314,8 +314,6 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             destination = Path(directory) / "output.lp"
             destination.write_text("previous", encoding="utf-8")
             host = mock.Mock()
-            host.data_text = ChunkedDummyText(" " * 1_100_000)
-            host._write_editor_chunks.side_effect = lambda *args, **kwargs: OPLIDE._write_editor_chunks(host, *args, **kwargs)
             dialog = mock.Mock()
             stop_button = mock.Mock()
             host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), stop_button)
@@ -324,12 +322,10 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             process.pid = 123
             process.is_alive.side_effect = [True, False]
             with mock.patch.object(pyopl_ide_bootstrap.multiprocessing, "get_context", return_value=context):
-                OPLIDE._export_large_model(host, str(destination), "highs", "minimize 0;", None)
-                for _ in range(10):
-                    if process.start.called:
-                        break
-                    dialog.after.call_args.args[1]()
+                OPLIDE._export_model_with_progress(host, str(destination), "highs", "minimize 0;", "value = 1;")
                 process.start.assert_called_once_with()
+                data_path = Path(context.Process.call_args.kwargs["args"][1])
+                self.assertEqual(data_path.read_text(encoding="utf-8"), "value = 1;")
                 stop_button.config.call_args.kwargs["command"]()
 
             process.terminate.assert_called_once_with()
@@ -354,7 +350,7 @@ class TestIDEUtilitiesMore(unittest.TestCase):
                 mock.patch.object(pyopl_ide_bootstrap.multiprocessing, "get_context", return_value=context),
                 mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as showerror,
             ):
-                OPLIDE._export_large_model(host, str(destination), "highs", "minimize 0;", None)
+                OPLIDE._export_model_with_progress(host, str(destination), "highs", "minimize 0;", None)
                 for _ in range(12):
                     if dialog.destroy.called:
                         break

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep the IDE responsive during Python, LP, and MPS exports by compiling in a cancellable background process regardless of editor size.
 - Limit the current data sent by Save Exemplar to 32 KiB and omit IDE session context while still saving the full data locally.
 
 ### Changed

@@ -1651,10 +1651,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
 
         dummy = SimpleNamespace(
             model_text=DummyText("dvar float+ x; minimize x; subject to { x >= 1; }"),
-            data_text=DummyText(""),
+            data_text=DummyText("sizes = [" + "1," * 100_000 + "1];"),
             solver=DummyVar("gurobi"),
             _model_editor_state=pyopl_ide_bootstrap._EditorBufferState(path="example.mod"),
             status_var=DummyVar(),
+            _export_model_with_progress=mock.Mock(),
             _append_output=mock.Mock(),
             _clear_output=mock.Mock(),
             _ensure_no_active_operation=lambda _label: True,
@@ -1672,21 +1673,19 @@ class TestPyOPLIDETyping(unittest.TestCase):
             mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror"),
             mock.patch.object(pyopl_ide_bootstrap.messagebox, "showwarning"),
         ):
-            stdout = StringIO()
-            with redirect_stdout(stdout):
-                OPLIDE.export_model(dummy)
+            OPLIDE.export_model(dummy)
 
         self.assertIn(("LP files", "*.lp"), captured.get("filetypes", []))
         self.assertIn(("MPS files", "*.mps"), captured.get("filetypes", []))
-        export_opl_model.assert_called_once_with(
-            "dvar float+ x; minimize x; subject to { x >= 1; }",
-            "",
-            "gurobi",
+        export_opl_model.assert_not_called()
+        dummy._export_model_with_progress.assert_called_once_with(
             "/tmp/example.lp",
+            "gurobi",
+            dummy.model_text.value,
+            dummy.data_text.value,
         )
         dummy._clear_output.assert_not_called()
         dummy._append_output.assert_not_called()
-        self.assertIn("Model exported to LP", stdout.getvalue())
 
     def test_save_exemplar_writes_reviewed_triplet_without_session_transcript(self):
         class DummyText:

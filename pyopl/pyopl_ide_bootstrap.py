@@ -7092,10 +7092,7 @@ class OPLIDE(TkinterDnD.Tk):
                 )
                 return
 
-            if model_code is None or data_code is None:
-                self._export_large_model(dest_path, solver_choice, model_code, data_code)
-                return
-            OPLIDE._export_small_model(self, model_code, data_code, solver_choice, dest_path, export_ext)
+            self._export_model_with_progress(dest_path, solver_choice, model_code, data_code)
         except Exception as e:
             detail = f"{type(e).__name__}: {e}"
             logging.getLogger(__name__).exception("Unexpected export error")
@@ -7103,24 +7100,16 @@ class OPLIDE(TkinterDnD.Tk):
             messagebox.showerror("Export model", f"Unexpected error:\n{detail}")
             self.status_var.set(f"Export failed: {detail}")
 
-    def _export_small_model(self, model_code: str, data_code: str, solver: str, path: str, extension: str) -> None:
-        try:
-            export_opl_model(model_code, data_code, solver, path)
-        except Exception as exc:
-            detail = f"{type(exc).__name__}: {exc}"
-            logging.getLogger(__name__).exception("Export failed")
-            self.status_var.set(f"Error: Export failed: {detail}")
-            messagebox.showerror("Export model", f"Export failed:\n{detail}")
-            return
-        self.status_var.set(f"Exported model to {path}")
-        print(f"Model exported to {extension.lstrip('.').upper()}")
-
-    def _export_large_model(self, destination: str, solver: str, model_code: Optional[str], data_code: Optional[str]) -> None:
+    def _export_model_with_progress(
+        self, destination: str, solver: str, model_code: Optional[str], data_code: Optional[str]
+    ) -> None:
         dialog, label, bar, stop_button = self._file_progress_dialog("Export model", "Preparing model...")
         try:
             temporary = tempfile.TemporaryDirectory(prefix=".pyopl-export-", dir=Path(destination).parent)
         except OSError as exc:
             dialog.destroy()
+            logging.getLogger(__name__).exception("Could not prepare export")
+            self.status_var.set(f"Export failed: {exc}")
             messagebox.showerror("Export model", f"Could not prepare export:\n{exc}", parent=self)
             return
         root = Path(temporary.name)
@@ -7186,6 +7175,7 @@ class OPLIDE(TkinterDnD.Tk):
                 return
             cleanup()
             self.status_var.set(f"Exported model to {destination}")
+            print(f"Model exported to {output_path.suffix[1:].upper()}")
 
         def launch(_content: Optional[str] = None) -> None:
             nonlocal process, messages, pending
