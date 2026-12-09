@@ -75,6 +75,7 @@ APP_NAME = "rhetor"
 CONFIG_FILENAME = "settings.json"
 _LIGHT_THEME = "bootstrap-light"
 _DARK_THEME = "bootstrap-dark"
+_EDITOR_CONTAINER_PADDING = 5
 _SESSION_ARTIFACT_UNSET = object()
 _MIPLIB_API = "https://api.github.com/repos/gwr3n/MIPLIB-PyOPL"
 _MIPLIB_RAW = "https://raw.githubusercontent.com/gwr3n/MIPLIB-PyOPL/main/PyOPL-models/"
@@ -3136,7 +3137,7 @@ class OPLIDE(TkinterDnD.Tk):
         # Model editor
         self.model_frame = ttk.Frame(self.editor_notebook, style="Editor.TFrame")
         model_editor_container = ttk.Frame(self.model_frame, style="Editor.TFrame")
-        model_editor_container.pack(fill=tk.BOTH, expand=1, padx=5, pady=5)
+        model_editor_container.pack(fill=tk.BOTH, expand=1, padx=5, pady=_EDITOR_CONTAINER_PADDING)
         model_gutter_canvas = tk.Canvas(model_editor_container, width=48, highlightthickness=0, bd=0)
         model_gutter_canvas.pack(side=tk.LEFT, fill=tk.Y)
         self.model_text = scrolledtext.ScrolledText(
@@ -3175,7 +3176,7 @@ class OPLIDE(TkinterDnD.Tk):
         # Use the same styled frame for consistent background
         self.data_frame = ttk.Frame(self.editor_notebook, style="Editor.TFrame")
         data_editor_container = ttk.Frame(self.data_frame, style="Editor.TFrame")
-        data_editor_container.pack(fill=tk.BOTH, expand=1, padx=5, pady=5)
+        data_editor_container.pack(fill=tk.BOTH, expand=1, padx=5, pady=_EDITOR_CONTAINER_PADDING)
         data_gutter_canvas = tk.Canvas(data_editor_container, width=48, highlightthickness=0, bd=0)
         data_gutter_canvas.pack(side=tk.LEFT, fill=tk.Y)
         self.data_text = scrolledtext.ScrolledText(
@@ -3378,7 +3379,7 @@ class OPLIDE(TkinterDnD.Tk):
 
     def _setup_genai_panel(self, parent: tk.PanedWindow) -> None:
         """Create the GenAI composer panel for the top row."""
-        panel = ttk.Frame(parent, style="Sidebar.TFrame", width=300, padding=(5, 10))
+        panel = ttk.Frame(parent, style="Sidebar.TFrame", width=300, padding=(5, 0, 5, 10))
         parent.add(panel, minsize=180)
         panel.pack_propagate(False)
         panel.columnconfigure(0, weight=1)
@@ -3387,11 +3388,10 @@ class OPLIDE(TkinterDnD.Tk):
 
         composer_panel = ttk.Frame(panel, style="Sidebar.TFrame", padding=(0, 0, 0, 0))
         composer_panel.columnconfigure(0, weight=1)
-        composer_panel.rowconfigure(0, minsize=24)
         composer_panel.grid(row=0, column=0, sticky="nsew")
 
         mode_frame = ttk.Frame(composer_panel, style="Sidebar.TFrame")
-        mode_frame.grid(row=1, column=0, sticky="ew", pady=(2, 10))
+        mode_frame.grid(row=1, column=0, sticky="ew")
         self.genai_mode_frame = mode_frame
         mode_frame.columnconfigure(0, weight=1, uniform="genai-mode")
         mode_frame.columnconfigure(1, minsize=4)
@@ -3400,7 +3400,7 @@ class OPLIDE(TkinterDnD.Tk):
         self.genai_generate_mode_button = ttk.Button(
             mode_frame,
             text="Generate",
-            style="GenaiModeActive.TButton",
+            style="GenaiPanelModeActive.TButton",
             width=mode_button_width,
             command=lambda: self._set_genai_panel_mode("generate"),
         )
@@ -3413,6 +3413,13 @@ class OPLIDE(TkinterDnD.Tk):
             command=lambda: self._set_genai_panel_mode("ask"),
         )
         self.genai_ask_mode_button.grid(row=0, column=2, sticky="ew")
+
+        def align_prompt_with_editor(event: tk.Event) -> None:
+            # The notebook and sidebar share a top edge; include the editor inset below the tab strip.
+            composer_panel.rowconfigure(1, minsize=event.y + _EDITOR_CONTAINER_PADDING)
+
+        for tab in (self.model_frame, self.data_frame):
+            tab.bind("<Configure>", align_prompt_with_editor, add="+")
 
         composer = ttk.Frame(composer_panel, style="Sidebar.TFrame")
         composer.grid(row=3, column=0, sticky="nsew", pady=(0, 0))
@@ -3689,10 +3696,12 @@ class OPLIDE(TkinterDnD.Tk):
         mode = self.genai_panel_mode_var.get() if hasattr(self, "genai_panel_mode_var") else "generate"
         if hasattr(self, "genai_generate_mode_button"):
             self.genai_generate_mode_button.configure(
-                style=("GenaiModeActive.TButton" if mode == "generate" else "GenaiMode.TButton")
+                style=("GenaiPanelModeActive.TButton" if mode == "generate" else "GenaiMode.TButton")
             )
         if hasattr(self, "genai_ask_mode_button"):
-            self.genai_ask_mode_button.configure(style=("GenaiModeActive.TButton" if mode == "ask" else "GenaiMode.TButton"))
+            self.genai_ask_mode_button.configure(
+                style=("GenaiPanelModeActive.TButton" if mode == "ask" else "GenaiMode.TButton")
+            )
 
     def _refresh_genai_panel_state(self) -> None:
         """Refresh docked GenAI panel labels and enabled state."""
@@ -8858,9 +8867,15 @@ class OPLIDE(TkinterDnD.Tk):
                 foreground=colors["sidebar_muted"],
                 font=(self.interface_font_family, 9),
             )
-            for style_name, background, foreground in (
-                ("GenaiMode.TButton", colors["paned_bg"], colors["sidebar_muted"]),
-                ("GenaiModeActive.TButton", colors["inset_border"], colors["sidebar_fg"]),
+            for style_name, background, foreground, active_background in (
+                ("GenaiMode.TButton", colors["paned_bg"], colors["sidebar_muted"], colors["inset_border"]),
+                ("GenaiModeActive.TButton", colors["inset_border"], colors["sidebar_fg"], colors["inset_border"]),
+                (
+                    "GenaiPanelModeActive.TButton",
+                    colors["list_select_bg"],
+                    colors["sidebar_fg"],
+                    colors["list_select_bg"],
+                ),
             ):
                 style.configure(
                     style_name,
@@ -8871,9 +8886,9 @@ class OPLIDE(TkinterDnD.Tk):
                     padding=(10, 5),
                     font=self.interface_button_font,
                 )
-                style.map(style_name, background=[("active", colors["inset_border"]), ("pressed", colors["inset_border"])])
+                style.map(style_name, background=[("active", active_background), ("pressed", active_background)])
             button_layout = OPLIDE._strip_focus_from_ttk_layout(self, style.layout("TButton"))
-            for style_name in ("TButton", "GenaiMode.TButton", "GenaiModeActive.TButton"):
+            for style_name in ("TButton", "GenaiMode.TButton", "GenaiModeActive.TButton", "GenaiPanelModeActive.TButton"):
                 style.layout(style_name, button_layout)
             style.configure("StatusBar.TFrame", background=colors["status_bg"])
             style.configure(
@@ -9837,14 +9852,18 @@ class _ComparisonDialog:
 
         def set_strategy(strategy: str) -> None:
             strategy_var.set(strategy)
-            abstract_button.configure(style=("GenaiModeActive.TButton" if strategy == "abstract" else "GenaiMode.TButton"))
-            concrete_button.configure(style=("GenaiModeActive.TButton" if strategy == "concrete" else "GenaiMode.TButton"))
+            abstract_button.configure(
+                style=("GenaiPanelModeActive.TButton" if strategy == "abstract" else "GenaiMode.TButton")
+            )
+            concrete_button.configure(
+                style=("GenaiPanelModeActive.TButton" if strategy == "concrete" else "GenaiMode.TButton")
+            )
 
         strategy_button_width = max(len("Abstract"), len("Concrete"))
         abstract_button = ttk.Button(
             strategy_frame,
             text="Abstract",
-            style="GenaiModeActive.TButton",
+            style="GenaiPanelModeActive.TButton",
             width=strategy_button_width,
             command=lambda: set_strategy("abstract"),
         )

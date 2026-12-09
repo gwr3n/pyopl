@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Center the Generate and Ask selectors between the top of the Rhetor sidebar and the prompt, which aligns with the inner Model and Data text boxes.
+- Match active Generate/Ask and Compare Model selector colors to the session-list selection color.
+
 ### Removed
 
 ## [v2.11.0] - 2026-12-09

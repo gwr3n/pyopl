@@ -87,6 +87,14 @@ class TestPyOPLIDETyping(unittest.TestCase):
             except pyopl_ide_bootstrap.tk.TclError as exc:
                 self.skipTest(f"Tk display unavailable: {exc}")
             try:
+                app.update_idletasks()
+                selector_top = app.genai_mode_frame.winfo_rooty()
+                selector_bottom = selector_top + app.genai_mode_frame.winfo_height()
+                top_gap = selector_top - app.genai_panel.winfo_rooty()
+                bottom_gap = app.genai_prompt_text.winfo_rooty() - selector_bottom
+                self.assertGreater(top_gap, 0)
+                self.assertLessEqual(abs(top_gap - bottom_gap), 1)
+                self.assertEqual(app.genai_prompt_text.winfo_rooty(), app.model_text.winfo_rooty())
                 app.withdraw()
                 dialog = pyopl_ide_bootstrap.tk.Toplevel(app)
                 description = pyopl_ide_bootstrap.tk.Text(dialog)
@@ -3358,6 +3366,30 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 self.assertEqual(redraw.call_count, 7)
                 self.assertEqual(list(callbacks), ["<Destroy>"])
 
+    def test_genai_mode_buttons_use_panel_active_style(self):
+        class DummyButton:
+            def __init__(self):
+                self.style = None
+
+            def configure(self, *, style):
+                self.style = style
+
+        for mode in ("generate", "ask"):
+            host = SimpleNamespace(
+                genai_panel_mode_var=SimpleNamespace(get=lambda mode=mode: mode),
+                genai_generate_mode_button=DummyButton(),
+                genai_ask_mode_button=DummyButton(),
+            )
+            OPLIDE._refresh_genai_mode_buttons(host)
+            self.assertEqual(
+                host.genai_generate_mode_button.style,
+                "GenaiPanelModeActive.TButton" if mode == "generate" else "GenaiMode.TButton",
+            )
+            self.assertEqual(
+                host.genai_ask_mode_button.style,
+                "GenaiPanelModeActive.TButton" if mode == "ask" else "GenaiMode.TButton",
+            )
+
     def test_apply_theme_colors_keeps_genai_button_font_independent_of_editor_font_size(self):
         class DummyVar:
             def __init__(self, value):
@@ -3428,6 +3460,12 @@ class TestPyOPLIDETyping(unittest.TestCase):
 
         self.assertEqual(dummy.style.configured["GenaiMode.TButton"]["font"], "TkDefaultFont")
         self.assertEqual(dummy.style.configured["GenaiModeActive.TButton"]["font"], "TkDefaultFont")
+        self.assertEqual(dummy.style.configured["GenaiPanelModeActive.TButton"]["font"], "TkDefaultFont")
+        self.assertEqual(dummy.style.configured["GenaiPanelModeActive.TButton"]["background"], "#cfe0ff")
+        self.assertEqual(
+            dummy.style.mapped["GenaiPanelModeActive.TButton"]["background"],
+            [("active", "#cfe0ff"), ("pressed", "#cfe0ff")],
+        )
         self.assertEqual(
             dummy.style.configured["Sidebar.TCheckbutton"],
             {"background": "#ffffff", "foreground": "#212529", "indicatormargin": (0, 0, 4, 0)},
@@ -3467,6 +3505,11 @@ class TestPyOPLIDETyping(unittest.TestCase):
         self.assertEqual(dummy.style.configured["TEntry"]["fieldbackground"], "#121212")
         self.assertEqual(dummy.style.configured["TButton"]["background"], "#303030")
         self.assertEqual(dummy.style.configured["GenaiModeActive.TButton"]["background"], "#303030")
+        self.assertEqual(dummy.style.configured["GenaiPanelModeActive.TButton"]["background"], "#264f78")
+        self.assertEqual(
+            dummy.style.mapped["GenaiPanelModeActive.TButton"]["background"],
+            [("active", "#264f78"), ("pressed", "#264f78")],
+        )
         self.assertEqual(dummy.style.configured["TNotebook.Tab"]["background"], "#242424")
         self.assertEqual(dummy.style.configured["TNotebook.Tab"]["bordercolor"], "#242424")
         self.assertEqual(dummy.style.mapped["TNotebook.Tab"]["background"], [("selected", "#121212")])
