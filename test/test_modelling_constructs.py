@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from pyopl.highs_codegen import HighsCodeGenerator, SemanticError
 from pyopl.pyopl_core import GurobiCodeGenerator, OPLLexer, OPLParser
@@ -22,6 +24,32 @@ class DummyAST:
 
 
 class TestModellingConstructs(unittest.TestCase):
+    def test_highs_indexed_boolean_variable_equalities(self):
+        from pyopl.pyopl_core import solve
+
+        cases = (
+            ("forall(link in Links) flags[link.row][link.source] == flags[link.row][link.target];", 0),
+            ('(flags[1]["left"]) == gate; gate == (flags[1]["right"]);', 1),
+            ('flags[1]["left"] == flags[1]["left"];', 2),
+        )
+        for constraints, expected in cases:
+            with self.subTest(constraints=constraints):
+                model = f"""
+                tuple Link {{ int row; string source; string target; }}
+                {{Link}} Links = {{<1, "left", "right">, <2, "left", "right">}};
+                {{string}} Keys = {{"left", "right"}};
+                dvar boolean flags[1..2][Keys];
+                dvar boolean gate;
+                maximize sum(row in 1..2) (flags[row]["left"] - flags[row]["right"]);
+                subject to {{ {constraints} }}
+                """
+                with TemporaryDirectory() as directory:
+                    model_file = Path(directory) / "boolean_equality.mod"
+                    model_file.write_text(model, encoding="utf-8")
+                    result = solve(str(model_file), solver="highs")
+                self.assertEqual(result["status"], "OPTIMAL", result)
+                self.assertAlmostEqual(result["objective_value"], expected)
+
     def test_objective_after_subject_to_is_accepted(self):
         from pyopl.pyopl_core import OPLLexer, OPLParser
 

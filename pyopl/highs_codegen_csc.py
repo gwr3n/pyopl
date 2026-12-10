@@ -5890,6 +5890,10 @@ class HighsCSCCodeGenerator(HighsCodeGeneratorBase):
         unwrapped = self._unwrap_parenthesized_node(node)
         if not isinstance(unwrapped, dict) or unwrapped.get("type") in ("boolean_literal", "sum"):
             return None
+        if self._is_declared_boolean_var_node(unwrapped):
+            return (
+                self._multi_indexed_var_name(unwrapped, env) if unwrapped.get("type") == "indexed_name" else unwrapped["value"]
+            )
         if (
             unwrapped.get("type") == "constraint"
             and unwrapped.get("op") in (">=", ">")
@@ -5924,6 +5928,7 @@ class HighsCSCCodeGenerator(HighsCodeGeneratorBase):
         if op_sym_top != "==" or not isinstance(left, dict) or not isinstance(right, dict):
             return False
         for variable_node, expression_node in ((left, right), (right, left)):
+            variable_node = self._unwrap_parenthesized_node(variable_node)
             if not self._is_declared_boolean_var_node(variable_node):
                 continue
             unwrapped = self._unwrap_parenthesized_node(expression_node)
