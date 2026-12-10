@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Match the Find and Replace dialog colors to the IDE theme.
+- Warn when solving an empty or whitespace-only model instead of attempting to compile it.
+
 ### Changed
 
 ### Removed

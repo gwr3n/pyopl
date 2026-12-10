@@ -179,6 +179,22 @@ class TestPyOPLIDETyping(unittest.TestCase):
                         self.assertEqual(path_entry.cget("style"), "CompareDialog.TEntry")
                     finally:
                         comparison.close()
+                    find_replace = pyopl_ide_bootstrap._FindReplaceDialog(app)
+                    find_replace.open()
+                    try:
+                        find_dialog = find_replace.dialog
+                        self.assertEqual(find_dialog.cget("bg"), colors["root_bg"])
+                        surfaces = [
+                            find_dialog.grid_slaves(row=row, column=column)[0]
+                            for row, column in ((0, 0), (1, 0), (2, 1), (2, 2), (3, 0))
+                        ]
+                        for widget in surfaces:
+                            style = widget.cget("style") or widget.winfo_class()
+                            self.assertEqual(app.style.lookup(style, "background"), colors["root_bg"])
+                            if widget.winfo_class() != "TFrame":
+                                self.assertEqual(app.style.lookup(style, "foreground"), colors["sidebar_fg"])
+                    finally:
+                        find_replace.close()
                     self.assertEqual(app.style.lookup("Sidebar.TCheckbutton", "background"), colors["sidebar_bg"])
                     self.assertEqual(app.style.lookup("Sidebar.TCheckbutton", "foreground"), colors["sidebar_fg"])
                     colors = app._theme_palette(theme)
@@ -2367,6 +2383,21 @@ class TestPyOPLIDETyping(unittest.TestCase):
         dummy._start_run_timer.assert_called_once_with("Solving model...")
         dummy.after.assert_called_once()
 
+    def test_run_model_warns_without_starting_an_operation_for_blank_model(self):
+        for model_text in ("\n", " \t\n\n"):
+            with self.subTest(model_text=model_text):
+                host = mock.Mock()
+                host._solver_ipc.process = None
+                host.model_text.get.return_value = model_text
+                host._data_editor_state = pyopl_ide_bootstrap._EditorBufferState()
+                host._start_foreground_operation.return_value = None
+
+                with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showwarning") as warning:
+                    OPLIDE.run_model(host)
+
+                warning.assert_called_once_with("Solve Model", "Model editor is empty.")
+                host._start_foreground_operation.assert_not_called()
+
     def test_run_model_validation_failure_does_not_start_solver_ui(self):
         operation = pyopl_ide_bootstrap._ForegroundOperation("solve", "Solve", "session-1")
         dummy = SimpleNamespace(
@@ -3673,6 +3704,8 @@ class TestPyOPLIDETyping(unittest.TestCase):
         model_text.get.return_value = "alpha beta Alpha"
         host = SimpleNamespace(
             data_text=data_text,
+            theme_var=SimpleNamespace(get=lambda: "bootstrap-light"),
+            style=mock.Mock(),
             _ensure_no_active_operation=mock.Mock(return_value=True),
             _undo=mock.Mock(),
             _redo=mock.Mock(),

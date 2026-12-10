@@ -6457,6 +6457,10 @@ class OPLIDE(TkinterDnD.Tk):
             return
 
         model_code = self.model_text.get(1.0, tk.END).rstrip("\n")
+        if not model_code.strip():
+            messagebox.showwarning("Solve Model", "Model editor is empty.")
+            return
+
         data_code: Optional[str] = None
         data_path = self._data_editor_state.path
         if data_path and not os.path.isfile(data_path):
@@ -9548,9 +9552,16 @@ class _FindReplaceDialog:
         dlg = tk.Toplevel(self.parent)
         self.dialog = dlg
         dlg.title("Find and Replace")
+        OPLIDE._theme_dialog(self.parent, dlg)
         dlg.transient(self.parent)
         dlg.resizable(False, False)
         dlg.grab_set()
+
+        colors = OPLIDE._theme_palette(self.parent.theme_var.get())
+        style = self.parent.style
+        style.configure("FindDialog.TFrame", background=colors["root_bg"])
+        for widget_style in ("FindDialog.TLabel", "FindDialog.TCheckbutton"):
+            style.configure(widget_style, background=colors["root_bg"], foreground=colors["sidebar_fg"])
 
         # Allow undo/redo while the dialog is active by binding the
         # common shortcuts to the IDE handlers on the dialog. These
@@ -9579,17 +9590,17 @@ class _FindReplaceDialog:
         regex_var = tk.BooleanVar(value=False)
         case_var = tk.BooleanVar(value=False)
 
-        ttk.Label(dlg, text="Find:").grid(row=0, column=0, sticky="w", padx=6, pady=(8, 2))
+        ttk.Label(dlg, text="Find:", style="FindDialog.TLabel").grid(row=0, column=0, sticky="w", padx=6, pady=(8, 2))
         find_entry = ttk.Entry(dlg, textvariable=fg_var, width=40)
         find_entry.grid(row=0, column=1, columnspan=3, padx=6, pady=(8, 2))
 
-        ttk.Label(dlg, text="Replace:").grid(row=1, column=0, sticky="w", padx=6, pady=2)
+        ttk.Label(dlg, text="Replace:", style="FindDialog.TLabel").grid(row=1, column=0, sticky="w", padx=6, pady=2)
         replace_entry = ttk.Entry(dlg, textvariable=rp_var, width=40)
         replace_entry.grid(row=1, column=1, columnspan=3, padx=6, pady=2)
 
-        regex_cb = ttk.Checkbutton(dlg, text="Regex", variable=regex_var)
+        regex_cb = ttk.Checkbutton(dlg, text="Regex", variable=regex_var, style="FindDialog.TCheckbutton")
         regex_cb.grid(row=2, column=1, sticky="w", padx=6)
-        case_cb = ttk.Checkbutton(dlg, text="Case sensitive", variable=case_var)
+        case_cb = ttk.Checkbutton(dlg, text="Case sensitive", variable=case_var, style="FindDialog.TCheckbutton")
         case_cb.grid(row=2, column=2, sticky="w", padx=6)
 
         # Buttons
@@ -9750,7 +9761,7 @@ class _FindReplaceDialog:
                 pass
             w.tag_remove("sel", "1.0", tk.END)
 
-        btn_frame = ttk.Frame(dlg)
+        btn_frame = ttk.Frame(dlg, style="FindDialog.TFrame")
         btn_frame.grid(row=3, column=0, columnspan=4, pady=8)
         ttk.Button(btn_frame, text="Prev", command=_find_prev).grid(row=0, column=0, padx=4)
         ttk.Button(btn_frame, text="Next", command=_find_next).grid(row=0, column=1, padx=4)
