@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Count isolated Tk tests in IDE coverage and exercise editor, dialog, and solver workflows with real widgets.
+
 ### Removed
 
 ## [v2.11.1] - 2026-12-09

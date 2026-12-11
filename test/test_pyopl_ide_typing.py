@@ -8,7 +8,7 @@ import time
 import unittest
 import warnings
 from builtins import open as builtin_open
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from datetime import datetime
 from io import StringIO
 from pathlib import Path
@@ -53,24 +53,851 @@ def _immediate_import(source, model, data):
 
 
 class TestPyOPLIDETyping(unittest.TestCase):
-    def test_text_padding_applies_to_editors_and_dialogs(self):
-        # Isolate Tk's application-wide state from other GUI tests.
-        if not os.environ.get("PYOPL_PADDING_TEST_CHILD"):
+    def _in_isolated_tk_process(self):
+        if not os.environ.get("PYOPL_TK_TEST_CHILD"):
             result = subprocess.run(
                 [
                     sys.executable,
                     "-m",
                     "unittest",
-                    "test.test_pyopl_ide_typing.TestPyOPLIDETyping.test_text_padding_applies_to_editors_and_dialogs",
+                    f"test.test_pyopl_ide_typing.{type(self).__name__}.{self._testMethodName}",
                 ],
-                env={**os.environ, "PYOPL_PADDING_TEST_CHILD": "1"},
+                env={**os.environ, "PYOPL_TK_TEST_CHILD": "1"},
                 capture_output=True,
                 text=True,
-                timeout=20,
+                timeout=45,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             if "skipped=1" in result.stderr:
                 self.skipTest(result.stderr)
+            return False
+        return True
+
+    def _open_isolated_ide(self):
+        settings_dir = self.enterContext(TemporaryDirectory())
+        self.enterContext(chdir(settings_dir))
+        self.enterContext(mock.patch.object(pyopl_ide_bootstrap, "user_config_dir", return_value=settings_dir))
+        self.enterContext(mock.patch.object(pyopl_ide_bootstrap, "RhetorIDEBridge"))
+        try:
+            with mock.patch.object(OPLIDE, "_build_genai_model_menus_async"):
+                app = OPLIDE()
+        except pyopl_ide_bootstrap.tk.TclError as exc:
+            if "display" not in str(exc).lower():
+                raise
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(app.destroy)
+        app.withdraw()
+        return app
+
+    def _dialog_widgets(self, parent, widget_type):
+        for child in parent.winfo_children():
+            if isinstance(child, widget_type):
+                yield child
+            yield from self._dialog_widgets(child, widget_type)
+
+    def _dialog_button(self, dialog, label):
+        return next(
+            button for button in self._dialog_widgets(dialog, pyopl_ide_bootstrap.ttk.Button) if button.cget("text") == label
+        )
+
+    def _wait_for_ide_status(self, app, prefix, show_error):
+        completed = pyopl_ide_bootstrap.tk.BooleanVar(app, False)
+        deadline = time.monotonic() + 8
+
+        def check_status():
+            if app.status_var.get().startswith(prefix):
+                completed.set(True)
+                app.quit()
+            elif show_error.called or time.monotonic() >= deadline:
+                app.quit()
+            else:
+                app.after(20, check_status)
+
+        app.after_idle(check_status)
+        app.mainloop()
+        show_error.assert_not_called()
+        self.assertTrue(completed.get(), app.status_var.get())
+
+    def test_export_import_and_solve_round_trip(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app.deiconify()
+        app.solver.set("highs")
+        app.model_text.insert("1.0", "dvar float+ amount; minimize amount; subject to { amount >= 3; }")
+        destination = Path.cwd() / "roundtrip.lp"
+        with (
+            mock.patch.object(pyopl_ide_bootstrap.filedialog, "asksaveasfilename", return_value=str(destination)),
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+        ):
+            app.export_model()
+            self._wait_for_ide_status(app, "Exported model", show_error)
+            self.assertGreater(destination.stat().st_size, 0)
+
+            with mock.patch.object(pyopl_ide_bootstrap.messagebox, "askyesnocancel", return_value=False):
+                app.import_model(str(destination))
+            self._wait_for_ide_status(app, "Imported model", show_error)
+            for state in (app._model_editor_state, app._data_editor_state):
+                self.assertTrue(Path(state.path).is_file())
+
+            app._on_select_genai_model("openai", "sample-model")
+            with mock.patch.object(
+                pyopl_ide_bootstrap, "generative_feedback", return_value={"feedback": "Use three units."}
+            ) as feedback:
+                app._genai_solve_and_explain()
+                self._wait_for_ide_status(app, "GenAI: explanation complete", show_error)
+            feedback.assert_called_once()
+            prompt, model_path, data_path = feedback.call_args.args
+            self.assertIn('"objective_value": 3', prompt)
+            self.assertEqual(model_path, app._model_editor_state.path)
+            self.assertEqual(data_path, app._data_editor_state.path)
+            self.assertEqual(feedback.call_args.kwargs["model_name"], "sample-model")
+        report = app.output_text.get("1.0", "end-1c")
+        self.assertIn("OPTIMAL", report)
+        self.assertIn("Use three units.", report)
+        self.assertRegex(report, r"(?i)objective[^\n]*\b3(?:\.0+)?\b")
+        self.assertIsNone(app._active_operation)
+        self.assertEqual(app._solver_progress_status_var.get(), "Solve complete.")
+
+    def test_editor_preferences_persist_and_dirty_quit_can_be_cancelled(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app._change_font_size(16)
+        self.assertEqual(app.font_size_var.get(), 16)
+        for editor in (app.model_text, app.data_text, app.genai_prompt_text):
+            self.assertEqual(int(app.tk.call("font", "actual", editor.cget("font"), "-size")), 16)
+        self.assertEqual(int(app.tk.call("font", "actual", app.output_text.cget("font"), "-size")), 15)
+        app._on_select_genai_method("pyopl_standard")
+        app.show_genai_panel_var.set(False)
+        app._toggle_genai_panel_visibility()
+        self.assertFalse(app._genai_panel_visible)
+        app.show_genai_panel_var.set(True)
+        app._toggle_genai_panel_visibility()
+        self.assertTrue(app._genai_panel_visible)
+
+        app.model_text.insert("1.0", "minimize 1;")
+        with mock.patch.object(pyopl_ide_bootstrap.messagebox, "askyesnocancel", side_effect=[None, False]):
+            app.new_model()
+            self.assertEqual(app._get_editor_text(app.model_text), "minimize 1;")
+            app.new_model()
+        self.assertEqual(app._get_editor_text(app.model_text), "")
+        self.assertIn("New model created", app.output_text.get("1.0", "end"))
+
+        app.model_text.insert("1.0", "dvar float+ amount;")
+        with (
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "askyesno", side_effect=[False, True]) as confirm,
+            mock.patch.object(app, "destroy") as destroy,
+        ):
+            app._on_close()
+            destroy.assert_not_called()
+            self.assertFalse(app._exemplar_save_state.closed)
+            app._on_close()
+            destroy.assert_called_once()
+        self.assertEqual(confirm.call_count, 2)
+        self.assertTrue(app._exemplar_save_state.closed)
+        self.assertEqual(app._load_settings()["font-size"], 16)
+        self.assertEqual(app._load_settings()["genai-method"], "pyopl_standard")
+
+    def test_import_stop_and_worker_exit_remove_partial_files(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk = pyopl_ide_bootstrap.tk
+        app.model_text.insert("1.0", "minimize 1;")
+        app._mark_editor_baselines_saved()
+        for mode in ("stop", "exit"):
+            with self.subTest(mode=mode):
+                process, messages, stopped = mock.Mock(), mock.Mock(), threading.Event()
+                process.is_alive.side_effect = [True, True, False] if mode == "stop" else [False]
+                process.exitcode = 7
+                messages.get_nowait.side_effect = queue.Empty
+                targets = []
+
+                def start_import(_source, *paths):
+                    for path in paths:
+                        path.parent.mkdir(exist_ok=True)
+                        path.write_text("partial", encoding="utf-8")
+                        targets.append(path)
+                    return process, messages, stopped
+
+                def handle_dialog(dialog):
+                    if mode == "stop":
+                        self._dialog_button(dialog, "Stop").invoke()
+
+                with (
+                    mock.patch.object(pyopl_ide_bootstrap, "start_import", side_effect=start_import),
+                    mock.patch.object(tk.Toplevel, "wait_visibility", handle_dialog),
+                    mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+                ):
+                    app.import_model("sample.lp")
+                    if mode == "stop":
+                        self._wait_for_ide_status(app, "Model import stopped", show_error)
+                        self.assertTrue(stopped.is_set())
+                        process.terminate.assert_called_once()
+                    else:
+                        self.assertIn("code 7", show_error.call_args.args[1])
+                messages.close.assert_called_once()
+                self.assertEqual(len(targets), 2)
+                self.assertFalse(any(path.exists() for path in targets))
+                self.assertEqual(app._get_editor_text(app.model_text), "minimize 1;")
+
+    def test_large_data_load_and_save_cancellation_preserve_files(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app.deiconify()
+        tk = pyopl_ide_bootstrap.tk
+        source, destination = (Path.cwd() / name for name in ("large.dat", "copy.dat"))
+        original = ("// data file padding " + "x" * 160 + "\n") * 5600 + "limit = 1;\n"
+        source.write_text(original, encoding="utf-8")
+        destination.write_text("original destination", encoding="utf-8")
+
+        def progress_dialog(title):
+            return next(child for child in app.winfo_children() if isinstance(child, tk.Toplevel) and child.title() == title)
+
+        with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error:
+            self.assertTrue(app._open_data_path(str(source)))
+            app.wait_window(progress_dialog("Open data file"))
+            self.assertEqual(app._get_editor_text(app.data_text), original)
+            self.assertEqual(app._data_editor_state.path, str(source))
+            app.data_text.insert("end-1c", "// changed\n")
+
+            with mock.patch.object(pyopl_ide_bootstrap.filedialog, "asksaveasfilename", return_value=str(destination)):
+                app.save_current_buffer_as()
+                self._dialog_button(progress_dialog("Save Data"), "Stop").invoke()
+                self.assertEqual(destination.read_text(encoding="utf-8"), "original destination")
+                self.assertEqual(app._data_editor_state.path, str(source))
+                self.assertFalse(list(destination.parent.glob(".copy.dat.*")))
+
+                app.save_current_buffer_as()
+                app.wait_window(progress_dialog("Save Data"))
+            show_error.assert_not_called()
+        self.assertEqual(destination.read_text(encoding="utf-8"), original + "// changed\n")
+        self.assertEqual(source.read_text(encoding="utf-8"), original)
+        self.assertEqual(app._data_editor_state.path, str(destination))
+        self.assertFalse(app._has_unsaved_editor_changes())
+
+    def test_request_history_previews_diffs_restores_renames_and_deletes(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app.deiconify()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        prior = "dvar float+ amount; minimize amount; subject to { amount >= 1; }"
+        current = prior.replace(">= 1", ">= 2")
+        session = app._clear_output("First run")
+        app._record_output_session_artifacts(session, model_text=prior)
+        app._clear_output("Second run")
+        app.model_text.insert("1.0", current)
+        app._mark_editor_baselines_saved()
+        request_index = app._session_state.ids.index(session)
+        menu = app.request_context_menu
+        with (
+            mock.patch.object(app.request_listbox, "nearest", return_value=request_index),
+            mock.patch.object(menu, "tk_popup"),
+        ):
+            app._on_request_right_click(SimpleNamespace(y=10, x_root=10, y_root=10))
+
+        for label, title in (("Preview", "Preview Session Model"), ("Diff", "Diff Against Current Model")):
+            with self.subTest(action=label):
+                menu.invoke(menu.index(label))
+                dialog = next(
+                    child for child in app.winfo_children() if isinstance(child, tk.Toplevel) and child.title() == title
+                )
+                preview = next(self._dialog_widgets(dialog, tk.Text))
+                self.assertIn(prior, preview.get("1.0", "end-1c"))
+                self.assertEqual(str(preview.cget("state")), "disabled")
+                if label == "Diff":
+                    self.assertTrue(preview.tag_ranges("diff_add"))
+                    self.assertTrue(preview.tag_ranges("diff_remove"))
+                self._dialog_button(dialog, "Close").invoke()
+
+        def edit_label(dialog):
+            entry = next(self._dialog_widgets(dialog, ttk.Entry))
+            entry.delete(0, "end")
+            entry.insert(0, "Baseline")
+            self._dialog_button(dialog, "OK").invoke()
+
+        with mock.patch.object(tk.Toplevel, "wait_window", edit_label):
+            menu.invoke(menu.index("Change label"))
+        self.assertTrue(app.request_listbox.get(request_index).endswith("Baseline"))
+
+        with mock.patch.object(pyopl_ide_bootstrap.messagebox, "askyesno", return_value=True):
+            menu.invoke(menu.index("Restore"))
+            self.assertEqual(app._get_editor_text(app.model_text), prior)
+            menu.invoke(menu.index("Delete entry"))
+            self.assertEqual(app.request_listbox.size(), 1)
+            self.assertIn("Second run", app.output_text.get("1.0", "end"))
+            menu.invoke(menu.index("Delete entry"))
+        self.assertEqual(app.request_listbox.size(), 0)
+        self.assertEqual(app.output_text.get("1.0", "end-1c"), "")
+
+    def test_retrieve_exemplar_loads_local_pair_and_description(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        models = Path.cwd() / "models"
+        example = models / "Inventory"
+        example.mkdir(parents=True)
+        model = "float demand = ...; dvar float+ supply; minimize supply; subject to { supply >= demand; }"
+        (example / "inventory.md").write_text("Cover the demand.", encoding="utf-8")
+        (example / "inventory.mod").write_text(model, encoding="utf-8")
+        (example / "inventory.dat").write_text("demand = 3;", encoding="utf-8")
+        with (
+            mock.patch.object(pyopl_ide_bootstrap.GenAIStrategyBase, "default_models_dirs", return_value=[models]),
+            mock.patch.object(pyopl_ide_bootstrap, "ExemplarRankingWorker") as worker,
+            mock.patch.object(tk.Toplevel, "after", return_value="exemplar-poll") as schedule,
+        ):
+            app.retrieve_exemplar()
+            dialog = next(child for child in app.winfo_children() if isinstance(child, tk.Toplevel))
+            tree = next(self._dialog_widgets(dialog, ttk.Treeview))
+            retrieve = self._dialog_button(dialog, "Retrieve")
+            self.assertTrue(retrieve.instate(["disabled"]))
+            package = next(row for row in tree.get_children() if tree.item(row, "text") == "Packaged exemplars")
+            (row,) = tree.get_children(package)
+            self.assertEqual(tree.item(row, "text"), "Inventory")
+
+            _, poll = schedule.call_args.args
+            status = dialog.grid_slaves(row=3)[0]
+            worker.return_value.is_alive.return_value = False
+            worker.return_value.get_nowait.side_effect = [("startup_error", None, "offline"), queue.Empty]
+            poll()
+            self.assertEqual(dialog.getvar(status.cget("textvariable")), "Semantic search is unavailable.")
+            worker.return_value.is_alive.return_value = True
+            worker.return_value.get_nowait.side_effect = [("error", 0, "failed"), queue.Empty]
+            poll()
+            self.assertEqual(dialog.getvar(status.cget("textvariable")), "Semantic search failed.")
+            self.assertFalse(tree.get_children())
+            worker.return_value.get_nowait.side_effect = [
+                ("ready", None, None),
+                ("success", 0, [{"path": str(example / "inventory.md")}]),
+                queue.Empty,
+            ]
+            poll()
+            (row,) = tree.get_children()
+            self.assertEqual(tree.selection(), (row,))
+            description = next(self._dialog_widgets(dialog, tk.Text))
+            self.assertEqual(description.get("1.0", "end-1c"), "Cover the demand.")
+            self.assertTrue(retrieve.instate(["!disabled"]))
+            retrieve.invoke()
+            worker.return_value.close.assert_called_once_with(wait=False)
+        self.assertFalse(dialog.winfo_exists())
+        self.assertEqual(app._editor_buffer_texts(), {"model_text": model, "data_text": "demand = 3;"})
+        self.assertEqual(app.status_var.get(), "Retrieved exemplar: Inventory")
+        self.assertNotEqual(app._model_editor_state.path, str(example / "inventory.mod"))
+
+    def test_discovered_model_generates_editor_files_and_request_output(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        with (
+            mock.patch.object(pyopl_ide_bootstrap, "list_openai_models", return_value=["sample-model"]),
+            mock.patch.object(pyopl_ide_bootstrap, "list_elm_models", side_effect=OSError("offline")),
+            mock.patch.object(pyopl_ide_bootstrap, "list_gemini_models", return_value=[]),
+            mock.patch.object(pyopl_ide_bootstrap, "list_ollama_models", return_value=[]),
+            mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
+            mock.patch.object(app, "after") as schedule,
+        ):
+            app._build_genai_model_menus_async()
+            self.assertEqual(app.genai_menu.entrycget(0, "label"), "Loading models...")
+            _, poll, discovery_queue = schedule.call_args.args
+            poll(discovery_queue)
+        self.assertEqual(app.genai_selection_var.get(), "openai|sample-model")
+        self.assertEqual(app._load_settings()["genai-selection"], "openai|sample-model")
+
+        model = "dvar float+ amount; minimize amount; subject to { amount >= 1; }"
+
+        def generate(prompt, model_path, data_path):
+            self.assertEqual(prompt, "Generate an example")
+            Path(model_path).write_text(model, encoding="utf-8")
+            Path(data_path).write_text("", encoding="utf-8")
+            return "Ready to solve."
+
+        runner = pyopl_ide_bootstrap._GenAIRequestRunner
+        with (
+            mock.patch.object(runner, "generate", side_effect=generate),
+            mock.patch.object(runner, "start", side_effect=lambda target: target()),
+        ):
+            app._open_genai_panel("generate", initial_text="Generate an example")
+            app._submit_genai_request()
+            app.update()
+        self.assertEqual(app._editor_buffer_texts(), {"model_text": model, "data_text": ""})
+        self.assertEqual(app.status_var.get(), "GenAI: generation complete")
+        self.assertIsNone(app._active_operation)
+        self.assertIsNone(app._collect_genai_prompt_input())
+        self.assertIn("Ready to solve.", app.output_text.get("1.0", "end"))
+
+    def test_generation_failure_and_late_result_preserve_editor_contents(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        original = "minimize 1;"
+        app.model_text.insert("1.0", original)
+        app._mark_editor_baselines_saved()
+        app._on_select_genai_model("openai", "sample-model")
+        runner = pyopl_ide_bootstrap._GenAIRequestRunner
+
+        def write_result(_prompt, model_path, data_path):
+            Path(model_path).write_text("minimize 2;", encoding="utf-8")
+            Path(data_path).write_text("", encoding="utf-8")
+
+        for mode in ("failure", "interrupted"):
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(runner, "start") as start,
+                mock.patch.object(
+                    runner, "generate", side_effect=OSError("Provider offline") if mode == "failure" else write_result
+                ),
+                mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+            ):
+                app._run_genai_generate("Generate an example")
+                with mock.patch.object(app, "after") as schedule:
+                    start.call_args.args[0]()
+                _, callback, *args = schedule.call_args.args
+                if mode == "interrupted":
+                    app.interrupt_active_operation()
+                callback(*args)
+                self.assertEqual(app._get_editor_text(app.model_text), original)
+                self.assertEqual(str(app.model_text.cget("state")), "normal")
+                self.assertIsNone(app._active_operation)
+                if mode == "failure":
+                    show_error.assert_called_once_with("GenAI Error", "OSError: Provider offline")
+                    self.assertEqual(app.status_var.get(), "GenAI: error")
+                else:
+                    show_error.assert_not_called()
+                    self.assertIn("interrupted", app.status_var.get())
+
+    def test_compare_dialog_browses_model_and_displays_proof(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        with TemporaryDirectory() as directory:
+            left, right = (Path(directory) / name for name in ("left.mod", "right.mod"))
+            for path in (left, right):
+                path.write_text("dvar float+ amount; minimize amount; subject to { amount >= 1; }", encoding="utf-8")
+            app._open_model_path(str(left))
+            dialog = pyopl_ide_bootstrap._ComparisonDialog(app)
+            dialog.open()
+            try:
+                window = dialog.dialog
+                compare = self._dialog_button(window, "Compare")
+                with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showwarning") as warn:
+                    compare.invoke()
+                    self.assertIn("Choose both", warn.call_args.args[1])
+
+                browse = [button for button in self._dialog_widgets(window, ttk.Button) if button.cget("text") == "Browse..."]
+                with mock.patch.object(pyopl_ide_bootstrap.filedialog, "askopenfilename", return_value=str(right)):
+                    browse[2].invoke()
+                self._dialog_button(window, "Concrete").invoke()
+                with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showwarning") as warn:
+                    self._dialog_button(window, "Generate").invoke()
+                    self.assertIn("Select a GenAI provider", warn.call_args.args[1])
+
+                result = next(self._dialog_widgets(window, tk.Text))
+                completed = tk.BooleanVar(app, False)
+
+                def record_completion(status):
+                    app.status_var.set(status)
+                    if status.startswith("Compare models:"):
+                        completed.set(True)
+
+                timeout = app.after(8000, completed.set, False)
+                try:
+                    with (
+                        mock.patch.object(dialog, "_set_status", side_effect=record_completion),
+                        mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as error,
+                    ):
+                        compare.invoke()
+                        self.assertEqual(compare.cget("text"), "Interrupt")
+                        self.assertIn("concrete strategy", result.get("1.0", "end"))
+                        app.wait_variable(completed)
+                        error.assert_not_called()
+                    self.assertTrue(completed.get(), result.get("1.0", "end"))
+                finally:
+                    app.after_cancel(timeout)
+                self.assertIn("equivalent", app.status_var.get().lower())
+                self.assertIn("left.mod", result.get("1.0", "end"))
+                self.assertEqual(compare.cget("text"), "Compare")
+                self.assertEqual(str(result.cget("state")), "disabled")
+            finally:
+                dialog.close()
+
+    def test_compare_dialog_mapping_success_failure_and_interruption(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        left, right = (Path.cwd() / name for name in ("left.mod", "right.mod"))
+        for path in (left, right):
+            path.write_text("dvar float+ amount; minimize amount; subject to { amount >= 1; }", encoding="utf-8")
+        app._open_model_path(str(left))
+        app._on_select_genai_model("openai", "sample-model")
+        dialog = pyopl_ide_bootstrap._ComparisonDialog(app)
+        dialog.open()
+        self.addCleanup(dialog.close)
+        window = dialog.dialog
+        entries = list(self._dialog_widgets(window, ttk.Entry))
+        entries[2].insert(0, str(right))
+        mapping_entry = entries[4]
+        result = next(self._dialog_widgets(window, tk.Text))
+        generate = self._dialog_button(window, "Generate")
+        compare = self._dialog_button(window, "Compare")
+        mapping_text = '[{"left": "amount", "right": "amount"}]'
+        callbacks = queue.Queue()
+
+        def schedule(_delay, callback, *args):
+            callbacks.put((callback, args))
+
+        def finish_mapping():
+            while not callbacks.empty():
+                callback, args = callbacks.get_nowait()
+                callback(*args)
+
+        def generate_mapping(*args):
+            args[-1]("Matching observables")
+            return mapping_text
+
+        with (
+            mock.patch.object(dialog, "_after", side_effect=schedule),
+            mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
+            mock.patch.object(pyopl_ide_bootstrap, "_generate_dialog_mapping_text", side_effect=generate_mapping) as worker,
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+        ):
+            generate.invoke()
+            self.assertEqual(generate.cget("text"), "Interrupt")
+            self.assertTrue(compare.instate(["disabled"]))
+            finish_mapping()
+            saved = Path(mapping_entry.get())
+            self.assertEqual(saved.read_text(encoding="utf-8"), mapping_text)
+            self.assertIn(mapping_text, result.get("1.0", "end"))
+            self.assertIn("Matching observables", app.output_text.get("1.0", "end"))
+
+            worker.side_effect = OSError("Provider offline")
+            generate.invoke()
+            finish_mapping()
+            self.assertIn("Provider offline", result.get("1.0", "end"))
+            show_error.assert_called_once_with("GenAI Error", "OSError: Provider offline", parent=window)
+
+            worker.side_effect = generate_mapping
+            generate.invoke()
+            generate.invoke()
+            finish_mapping()
+            self.assertIn("interrupted", result.get("1.0", "end"))
+            self.assertEqual(set(saved.parent.glob("observable_mapping_*.json")), {saved})
+            self.assertEqual(mapping_entry.get(), str(saved))
+            self.assertEqual(generate.cget("text"), "Generate")
+            self.assertTrue(compare.instate(["!disabled"]))
+            self.assertIsNone(app._active_operation)
+
+    def test_open_save_and_start_new_session_with_real_editors(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        with TemporaryDirectory() as directory:
+            model_path = Path(directory) / "example.mod"
+            data_path = Path(directory) / "example.dat"
+            model = "float limit = ...; dvar float+ amount; minimize amount; subject to { amount >= limit; }"
+            model_path.write_text(model, encoding="utf-8")
+            data_path.write_text("limit = 1;", encoding="utf-8")
+            with mock.patch.object(
+                pyopl_ide_bootstrap.filedialog, "askopenfilename", side_effect=[str(model_path), str(data_path)]
+            ):
+                app.open_file()
+                app.open_file()
+            self.assertEqual(app._editor_buffer_texts(), {"model_text": model, "data_text": "limit = 1;"})
+            self.assertEqual(app.editor_notebook.select(), str(app.data_frame))
+
+            app.data_text.replace("1.0", "end-1c", "limit = 2;")
+            app.save_current_buffer()
+            self.assertEqual(data_path.read_text(encoding="utf-8"), "limit = 2;")
+            session = Path(app._session_file_path())
+            self.assertTrue(session.is_file())
+
+            with mock.patch.object(pyopl_ide_bootstrap.messagebox, "askyesno", side_effect=[False, True]):
+                app.new_session()
+                self.assertTrue(session.is_file())
+                app.new_session()
+            self.assertFalse(session.exists())
+            self.assertEqual(app._editor_buffer_texts(), {"model_text": "", "data_text": ""})
+            self.assertEqual(app.status_var.get(), "Session cleared.")
+
+    def test_comparison_controls_recover_from_worker_errors_and_interrupt(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        model = Path.cwd() / "sample.mod"
+        model.write_text("minimize 0;", encoding="utf-8")
+        dialog = pyopl_ide_bootstrap._ComparisonDialog(app)
+        dialog.open()
+        self.addCleanup(dialog.close)
+        window = dialog.dialog
+        entries = list(self._dialog_widgets(window, ttk.Entry))
+        for index in (0, 2):
+            entries[index].insert(0, str(model))
+        data, mapping = (Path.cwd() / name for name in ("sample.dat", "mapping.json"))
+        data.write_text("", encoding="utf-8")
+        mapping.write_text("[]", encoding="utf-8")
+        browse = [button for button in self._dialog_widgets(window, ttk.Button) if button.cget("text") == "Browse..."]
+        with mock.patch.object(
+            pyopl_ide_bootstrap.filedialog, "askopenfilename", side_effect=[str(data), str(data), str(mapping)]
+        ):
+            for index in (1, 3, 4):
+                browse[index].invoke()
+        self.assertEqual([entries[index].get() for index in (1, 3, 4)], [str(data), str(data), str(mapping)])
+        compare = self._dialog_button(window, "Compare")
+        result = next(self._dialog_widgets(window, tk.Text))
+
+        for mode, expected in (
+            ("interrupt", "interrupted by user"),
+            ("start", "worker could not start"),
+            ("exit", "terminated unexpectedly"),
+            ("validation", "unsupported expression"),
+            ("invalid", "bad worker response"),
+        ):
+            with (
+                self.subTest(mode=mode),
+                mock.patch.object(dialog, "process_state") as worker,
+                mock.patch.object(window, "after", return_value="poll") as schedule,
+                mock.patch.object(window, "after_cancel"),
+                mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+            ):
+                worker.process.is_alive.side_effect = [True, False]
+                worker.read_nowait.side_effect = {
+                    "exit": [queue.Empty, queue.Empty],
+                    "invalid": ValueError("bad worker response"),
+                }.get(mode)
+                worker.read_nowait.return_value = ("validation_error", "unsupported expression")
+                if mode == "start":
+                    worker.start.side_effect = OSError("worker could not start")
+                compare.invoke()
+                if mode == "interrupt":
+                    compare.invoke()
+                    worker.interrupt.assert_called_once()
+                elif mode != "start":
+                    _, callback, request = schedule.call_args.args
+                    callback(request)
+                    if mode == "exit":
+                        self.assertEqual(compare.cget("text"), "Interrupt")
+                        callback(request)
+                self.assertIn(expected, result.get("1.0", "end"))
+                self.assertEqual(compare.cget("text"), "Compare")
+                self.assertIsNone(dialog._active_request)
+                self.assertEqual(show_error.called, mode in ("start", "exit", "invalid"))
+
+    def test_prompt_dialog_manages_duplicate_attachments_and_cancellation(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app.deiconify()
+        tk = pyopl_ide_bootstrap.tk
+
+        def submit_with_images(dialog):
+            menu = next(self._dialog_widgets(dialog, tk.Menu))
+            images = next(self._dialog_widgets(dialog, tk.Listbox))
+            dialog.update_idletasks()
+            with mock.patch.object(menu, "tk_popup") as popup:
+                images.event_generate("<Button-3>", x=3, y=3)
+                popup.assert_called_once()
+                self.assertEqual(menu.entrycget("Clear All", "state"), "disabled")
+                menu.invoke(menu.index("Attach Images..."))
+                self.assertEqual(images.get(0, "end"), ("first.png", "second.png"))
+                images.event_generate("<Button-3>", x=3, y=3)
+                self.assertEqual(images.curselection(), (0,))
+                images.selection_clear(0, "end")
+                menu.invoke(menu.index("Remove Selected"))
+                self.assertEqual(images.get(0, "end"), ("second.png",))
+                menu.invoke(menu.index("Clear All"))
+                self.assertEqual(images.size(), 0)
+                menu.invoke(menu.index("Attach Images..."))
+                images.selection_set(0)
+                menu.invoke(menu.index("Remove Selected"))
+            self._dialog_button(dialog, "OK").invoke()
+
+        with (
+            mock.patch.object(tk.Toplevel, "wait_window", submit_with_images),
+            mock.patch.object(
+                pyopl_ide_bootstrap.filedialog,
+                "askopenfilenames",
+                return_value=("first.png", "first.png", "second.png"),
+            ),
+        ):
+            self.assertEqual(
+                app._ask_prompt_with_images("Generate", "Describe the model", "Minimize cost  \n"),
+                {"text": "Minimize cost", "images": [{"path": "second.png"}]},
+            )
+
+        for action, expected in (("OK", "Keep this"), ("Cancel", None)):
+            with (
+                self.subTest(action=action),
+                mock.patch.object(tk.Toplevel, "wait_window", lambda dialog: self._dialog_button(dialog, action).invoke()),
+            ):
+                self.assertEqual(app._ask_multiline("Prompt", "Edit this", "Keep this\n"), expected)
+                self.assertEqual(app._ask_prompt_with_images("Prompt", "Edit this", "Keep this\n"), expected)
+
+    def test_composer_attachment_menu_requires_a_row_hit_to_remove(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app.deiconify()
+        images, menu = app.genai_attachment_listbox, app.genai_attachment_menu
+        event = SimpleNamespace(x=0, y=0, x_root=10, y_root=10)
+        with mock.patch.object(menu, "tk_popup"):
+            app._on_genai_attachment_right_click(event)
+            self.assertEqual(str(menu.entrycget("Clear all", "state")), "disabled")
+
+            with mock.patch.object(
+                pyopl_ide_bootstrap.filedialog, "askopenfilenames", return_value=("first.png", "second.png")
+            ):
+                app._genai_add_images()
+            app.update_idletasks()
+            x, y, width, height = images.bbox(0)
+            event.x, event.y = x + width + 1, y + height // 2
+            app._on_genai_attachment_right_click(event)
+            self.assertEqual(str(menu.entrycget("Remove selected", "state")), "disabled")
+            self.assertEqual(str(menu.entrycget("Clear all", "state")), "normal")
+
+            event.x = x + width // 2
+            app._on_genai_attachment_right_click(event)
+            self.assertEqual(images.curselection(), (0,))
+            menu.invoke(menu.index("Remove selected"))
+            self.assertEqual(images.get(0, "end"), ("second.png",))
+            menu.invoke(menu.index("Clear all"))
+            self.assertEqual(images.size(), 0)
+
+    def test_ask_previews_revision_before_applying_it_to_editors(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        path = Path.cwd() / "sample.mod"
+        original = "dvar float+ amount; minimize amount; subject to { amount >= 1; }"
+        revised = original.replace(">= 1", ">= 2")
+        path.write_text(original, encoding="utf-8")
+        app._open_model_path(str(path))
+        app._on_select_genai_model("openai", "sample-model")
+        app._open_genai_panel("ask", initial_text="Revise the minimum")
+        runner = pyopl_ide_bootstrap._GenAIRequestRunner
+        with (
+            mock.patch.object(runner, "feedback", return_value={"feedback": "Use two units.", "revised_model": revised}),
+            mock.patch.object(runner, "start", side_effect=lambda target: target()),
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+        ):
+            app.genai_submit_button.invoke()
+            self._wait_for_ide_status(app, "GenAI: feedback complete", show_error)
+            self.assertEqual(app._get_editor_text(app.model_text), original)
+            preview = app._genai_diff_preview_window
+            diff = next(self._dialog_widgets(preview, pyopl_ide_bootstrap.tk.Text))
+            self.assertTrue(diff.tag_ranges("diff_add"))
+            self.assertTrue(diff.tag_ranges("diff_remove"))
+            self._dialog_button(preview, "Apply revisions").invoke()
+            show_error.assert_not_called()
+        self.assertEqual(app._get_editor_text(app.model_text), revised)
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        self.assertIsNone(app._genai_revisions.pending)
+        self.assertFalse(preview.winfo_exists())
+
+    def test_exemplar_review_accepts_description_edits_and_preserves_sources(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk = pyopl_ide_bootstrap.tk
+        model = "dvar float+ amount; minimize amount; subject to { amount >= 1; }"
+        draft = exemplar_distillation.ExemplarDraft(
+            name="Minimum Amount", description="A small example.", model=model, data=""
+        )
+
+        def accept_review(dialog):
+            description, model_editor, data_editor = self._dialog_widgets(dialog, tk.Text)
+            self.assertEqual(str(model_editor.cget("state")), "disabled")
+            self.assertEqual(str(data_editor.cget("state")), "disabled")
+            accept = self._dialog_button(dialog, "Accept & Save")
+            description.delete("1.0", "end")
+            description.event_generate("<<Modified>>")
+            self.assertTrue(accept.instate(["disabled"]))
+            description.replace("1.0", "end-1c", "A revised description.")
+            description.event_generate("<<Modified>>")
+            self.assertTrue(accept.instate(["!disabled"]))
+            accept.invoke()
+
+        with TemporaryDirectory() as directory, mock.patch.object(tk.Toplevel, "wait_window", accept_review):
+            reviewed = app._review_exemplar_draft(draft, Path(directory))
+        self.assertIsNotNone(reviewed)
+        self.assertEqual(reviewed.description, "A revised description.")
+        self.assertEqual((reviewed.model, reviewed.data), (model, ""))
+
+    def test_find_replace_dialog_navigates_and_edits_matches(self):
+        if not self._in_isolated_tk_process():
+            return
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk display unavailable: {exc}")
+        self.addCleanup(root.destroy)
+        root.withdraw()
+        editor = tk.Text(root, undo=True)
+        editor.insert("1.0", "Alpha alpha ALPHA beta42 beta17")
+        changed = mock.Mock()
+        with mock.patch.multiple(
+            root,
+            create=True,
+            data_text=editor,
+            theme_var=tk.StringVar(root, "bootstrap-light"),
+            style=ttk.Style(root),
+            _undo=editor.edit_undo,
+            _redo=editor.edit_redo,
+            _get_active_editor=lambda: editor,
+            _on_text_change=changed,
+        ):
+            dialog = pyopl_ide_bootstrap._FindReplaceDialog(root)
+            dialog.open()
+        window = dialog.dialog
+        find = window.grid_slaves(row=0, column=1)[0]
+        replacement = window.grid_slaves(row=1, column=1)[0]
+        regex = window.grid_slaves(row=2, column=1)[0]
+        case_sensitive = window.grid_slaves(row=2, column=2)[0]
+        buttons = {button.cget("text"): button for button in window.grid_slaves(row=3)[0].winfo_children()}
+
+        buttons["Next"].invoke()
+        self.assertFalse(editor.tag_ranges("find_match"))
+        find.insert(0, "alpha")
+        buttons["Next"].invoke()
+        self.assertEqual(editor.get("sel.first", "sel.last"), "Alpha")
+        buttons["Next"].invoke()
+        self.assertEqual(editor.get("sel.first", "sel.last"), "alpha")
+        buttons["Prev"].invoke()
+        self.assertEqual(editor.get("sel.first", "sel.last"), "Alpha")
+
+        case_sensitive.invoke()
+        replacement.insert(0, "A")
+        buttons["Replace All"].invoke()
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA beta42 beta17")
+        regex.invoke()
+        find.delete(0, "end")
+        find.insert(0, r"beta(\d+)")
+        replacement.delete(0, "end")
+        replacement.insert(0, r"item\1")
+        buttons["Replace"].invoke()
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA item42 beta17")
+        buttons["Replace All"].invoke()
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA item42 item17")
+        self.assertEqual(changed.call_args_list, [mock.call(editor, is_data=True)] * 3)
+
+        find.delete(0, "end")
+        find.insert(0, "[")
+        with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as showerror:
+            for label in ("Next", "Prev", "Replace All"):
+                buttons[label].invoke()
+            self.assertEqual(showerror.call_args_list, [mock.call("Regex error", "Invalid regular expression")] * 3)
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA item42 item17")
+        buttons["Close"].invoke()
+        self.assertFalse(window.winfo_exists())
+
+    def test_text_padding_applies_to_editors_and_dialogs(self):
+        if not self._in_isolated_tk_process():
             return
 
         with (

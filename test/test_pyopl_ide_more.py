@@ -1,8 +1,10 @@
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -2369,6 +2371,101 @@ minimize x;
         dummy.stop_model.assert_called_once()
         dummy.destroy.assert_called_once()
         dummy.quit.assert_called_once()
+
+
+class TestIDEWorkerAndMapping(unittest.TestCase):
+    def test_indexed_mapping_generation_validates_response(self):
+        mapping = json.dumps(
+            {
+                "schema": "pyopl.uniform_indexed_observable_mapping",
+                "version": 1,
+                "observables": [
+                    {
+                        "kind": "indexed",
+                        "name": "x[{t}]",
+                        "left": {"expression": "x[t]", "domains": [{"name": "t", "range": "1..N"}]},
+                        "right": {"expression": "x[t]", "domains": [{"name": "t", "range": "1..N"}]},
+                    }
+                ],
+                "parameter_contract": {"facts": [], "indexed_facts": []},
+            }
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            left = Path(directory) / "left.mod"
+            right = Path(directory) / "right.mod"
+            left.write_text("left model", encoding="utf-8")
+            right.write_text("right model", encoding="utf-8")
+            progress = mock.Mock()
+            with mock.patch.object(
+                pyopl_ide_bootstrap, "generative_indexed_observable_mapping", return_value=mapping
+            ) as generate:
+                result = pyopl_ide_bootstrap._generate_dialog_mapping_text(
+                    str(left), str(right), "", "", "abstract", "test-model", "openai", progress
+                )
+            self.assertEqual(result, mapping)
+            generate.assert_called_once_with(
+                "left model", "right model", model_name="test-model", llm_provider="openai", progress=progress
+            )
+            with mock.patch.object(
+                pyopl_ide_bootstrap, "generative_indexed_observable_mapping", return_value='{"schema": "wrong"}'
+            ):
+                with self.assertRaisesRegex(ValueError, "unsupported uniform indexed mapping schema"):
+                    pyopl_ide_bootstrap._generate_dialog_mapping_text(
+                        str(left), str(right), "", "", "abstract", "test-model", "openai", progress
+                    )
+
+    def test_grounded_mapping_generation_uses_data_and_validates_columns(self):
+        left_model = "int n = ...; dvar float x[1..n]; minimize x[1]; subject to {}"
+        right_model = "int n = ...; dvar float y[1..n]; minimize y[1]; subject to {}"
+        mapping = [{"name": "first", "left": {"coefficients": {"x_1": 1}}, "right": {"coefficients": {"y_1": 1}}}]
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / name for name in ("left.mod", "right.mod", "left.dat", "right.dat")]
+            for path, content in zip(paths, (left_model, right_model, "n = 1;", "n = 1;")):
+                path.write_text(content, encoding="utf-8")
+            progress = mock.Mock()
+            mapping_text = json.dumps(mapping)
+            with mock.patch.object(
+                pyopl_ide_bootstrap, "generative_observable_mapping", return_value=mapping_text
+            ) as generate:
+                result = pyopl_ide_bootstrap._generate_dialog_mapping_text(
+                    *(str(path) for path in paths), "abstract", "test-model", "openai", progress
+                )
+            self.assertEqual(result, mapping_text)
+            generate.assert_called_once_with(
+                left_model, right_model, "n = 1;", "n = 1;", model_name="test-model", llm_provider="openai", progress=progress
+            )
+
+            mapping[0]["left"]["coefficients"] = {"missing_left": 1}
+            mapping[0]["right"]["coefficients"] = {"missing_right": 1}
+            with mock.patch.object(pyopl_ide_bootstrap, "generative_observable_mapping", return_value=json.dumps(mapping)):
+                with self.assertRaisesRegex(ValueError, r"left: missing_left; right: missing_right"):
+                    pyopl_ide_bootstrap._generate_dialog_mapping_text(
+                        *(str(path) for path in paths), "concrete", "test-model", "openai", progress
+                    )
+
+    def test_solver_worker_reports_failure_and_flushes_logs(self):
+        logs = mock.Mock()
+        terminal = mock.Mock()
+        stop = mock.Mock()
+        stop.is_set.return_value = True
+
+        def fail_solve(*args, **kwargs):
+            print("partial log", end="")
+            self.assertTrue(kwargs["stop_requested"]())
+            kwargs["progress_callback"]({"nodes": 3})
+            raise ValueError("invalid model")
+
+        with (
+            mock.patch.object(pyopl_ide_bootstrap, "_FdLogRedirector", return_value=nullcontext()),
+            mock.patch("pyopl.pyopl_core.solve", side_effect=fail_solve),
+        ):
+            pyopl_ide_bootstrap._solve_wrapper("model.mod", "data.dat", "highs", {"limit": 1}, logs, stop, terminal)
+
+        self.assertEqual(logs.put.call_args_list, [mock.call(("progress", {"nodes": 3})), mock.call(("log", "partial log"))])
+        kind, message = terminal.send.call_args.args[0]
+        self.assertEqual(kind, "error")
+        self.assertIn("invalid model", message)
+        terminal.close.assert_called_once_with()
 
 
 if __name__ == "__main__":  # pragma: no cover

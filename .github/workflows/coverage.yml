@@ -26,9 +26,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install ".[dev]"
+      - name: Install virtual display tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb xauth
       - name: Run tests with coverage (unittest)
         run: |
-          python -m coverage run --source=pyopl -m unittest discover -v -s test -p 'test_*.py'
+          xvfb-run -a python -m coverage run --source=pyopl -m unittest discover -v -s test -p 'test_*.py'
           python -m coverage xml
       - name: Upload coverage reports to Codecov
         uses: codecov/codecov-action@v5
