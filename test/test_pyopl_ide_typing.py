@@ -159,6 +159,42 @@ class TestPyOPLIDETyping(unittest.TestCase):
         self.assertIsNone(app._active_operation)
         self.assertEqual(app._solver_progress_status_var.get(), "Solve complete.")
 
+    def test_solve_rejects_malformed_and_missing_saved_data(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        data = Path.cwd() / "sample.dat"
+        data.write_text("limit = 1;", encoding="utf-8")
+        app._open_data_path(str(data))
+        app.model_text.insert("1.0", "float limit = ...; minimize limit;")
+        app.data_text.replace("1.0", "end-1c", "limit = [;")
+        with mock.patch.object(OPLIDE, "_start_solver_process") as start:
+            app.run_model()
+            self.assertIn("Data file failed to parse", app.status_var.get())
+            self.assertIn("Data file failed to parse", app.output_text.get("1.0", "end"))
+            self.assertIsNone(app._active_operation)
+            self.assertEqual(str(app.data_text.cget("state")), "normal")
+
+            data.unlink()
+            app.run_model()
+            self.assertEqual(app.status_var.get(), f"Data file not found: {data}")
+            start.assert_not_called()
+
+    def test_solver_log_reuse_clears_old_text_without_losing_request_output(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        session = app._clear_output("Saved output")
+        app._show_solver_log_textbox()
+        log = app._solver_log_text
+        app._append_solver_log_text("old solver log")
+        self.assertIn("old solver log", log.get("1.0", "end"))
+        app._show_solver_log_textbox()
+        self.assertIs(app._solver_log_text, log)
+        self.assertEqual(log.get("1.0", "end-1c"), "")
+        self.assertEqual(str(log.cget("state")), "disabled")
+        self.assertIn("Saved output", app._session_state.sessions[session])
+
     def test_editor_preferences_persist_and_dirty_quit_can_be_cancelled(self):
         if not self._in_isolated_tk_process():
             return
@@ -278,6 +314,66 @@ class TestPyOPLIDETyping(unittest.TestCase):
         self.assertEqual(app._data_editor_state.path, str(destination))
         self.assertFalse(app._has_unsaved_editor_changes())
 
+    def test_session_recovers_from_corrupt_file_and_first_replace_failure(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        session_id = app._clear_output("Retained request")
+        path = Path(app._session_file_path())
+        path.write_text("{broken", encoding="utf-8")
+        with self.assertLogs(pyopl_ide_bootstrap.__name__, level="ERROR") as logged:
+            app._load_session()
+        self.assertIn("Failed to read .pyopl_session", logged.output[0])
+        self.assertIn("Retained request", app.output_text.get("1.0", "end"))
+
+        replace = os.replace
+
+        def replace_after_removal(source, destination):
+            if Path(destination).exists():
+                raise PermissionError("Cannot replace an existing session")
+            replace(source, destination)
+
+        with mock.patch.object(pyopl_ide_bootstrap.os, "replace", side_effect=replace_after_removal) as rename:
+            app._save_session()
+        self.assertEqual(rename.call_count, 2)
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        self.assertIn("Retained request", payload["output_sessions"][session_id])
+        self.assertFalse(path.with_suffix(".tmp").exists())
+
+    def test_editor_commands_target_focus_then_selected_tab(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        model, data = app.model_text, app.data_text
+        model.insert("1.0", "minimize 0;")
+        data.insert("1.0", "limit = 1;")
+        app._mark_editor_baselines_saved()
+        for editor, select_all in ((model, app._select_all_model), (data, app._select_all_data)):
+            self.assertEqual(select_all(), "break")
+            self.assertEqual(editor.index("sel.first"), "1.0")
+            self.assertEqual(editor.index("sel.last"), editor.index("end"))
+            self.assertEqual(editor.index("insert"), "1.0")
+            editor.tag_remove("sel", "1.0", "end")
+            editor.edit_reset()
+
+        app.editor_notebook.select(app.model_frame)
+        data.replace("1.0", "end-1c", "limit = 2;")
+        with mock.patch.object(app, "focus_get", return_value=data):
+            app._undo()
+            self.assertEqual(app._get_editor_text(data), "limit = 1;")
+            app._redo()
+            self.assertEqual(app._get_editor_text(data), "limit = 2;")
+
+        with mock.patch.object(app, "focus_get", return_value=None):
+            model.insert("end-1c", "\n// edit")
+            app._undo()
+            app._undo()
+            self.assertEqual(app._get_editor_text(model), "minimize 0;")
+            app._redo()
+            app._redo()
+            self.assertIn("// edit", app._get_editor_text(model))
+        self.assertEqual(app._get_editor_text(data), "limit = 2;")
+
     def test_request_history_previews_diffs_restores_renames_and_deletes(self):
         if not self._in_isolated_tk_process():
             return
@@ -298,6 +394,9 @@ class TestPyOPLIDETyping(unittest.TestCase):
             mock.patch.object(menu, "tk_popup"),
         ):
             app._on_request_right_click(SimpleNamespace(y=10, x_root=10, y_root=10))
+        app._on_request_select(None)
+        self.assertIn("First run", app.output_text.get("1.0", "end"))
+        self.assertNotIn("Second run", app.output_text.get("1.0", "end"))
 
         for label, title in (("Preview", "Preview Session Model"), ("Diff", "Diff Against Current Model")):
             with self.subTest(action=label):
@@ -319,6 +418,15 @@ class TestPyOPLIDETyping(unittest.TestCase):
             entry.insert(0, "Baseline")
             self._dialog_button(dialog, "OK").invoke()
 
+        initial_label = app.request_listbox.get(request_index)
+        for label in ("", "x" * 51):
+            with (
+                mock.patch.object(app, "_ask_short_text", return_value=label),
+                mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+            ):
+                menu.invoke(menu.index("Change label"))
+                show_error.assert_called_once()
+                self.assertEqual(app.request_listbox.get(request_index), initial_label)
         with mock.patch.object(tk.Toplevel, "wait_window", edit_label):
             menu.invoke(menu.index("Change label"))
         self.assertTrue(app.request_listbox.get(request_index).endswith("Baseline"))
@@ -387,6 +495,75 @@ class TestPyOPLIDETyping(unittest.TestCase):
         self.assertEqual(app._editor_buffer_texts(), {"model_text": model, "data_text": "demand = 3;"})
         self.assertEqual(app.status_var.get(), "Retrieved exemplar: Inventory")
         self.assertNotEqual(app._model_editor_state.path, str(example / "inventory.mod"))
+
+    def test_remote_exemplar_catalog_can_retry_after_load_failure(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        tk, ttk = pyopl_ide_bootstrap.tk, pyopl_ide_bootstrap.ttk
+        with (
+            mock.patch.object(pyopl_ide_bootstrap.GenAIStrategyBase, "default_models_dirs", return_value=[]),
+            mock.patch.object(pyopl_ide_bootstrap, "ExemplarRankingWorker"),
+            mock.patch.object(pyopl_ide_bootstrap.threading, "Thread", _ImmediateThread),
+            mock.patch.object(pyopl_ide_bootstrap, "_miplib_exemplars", side_effect=[OSError("offline"), []]) as catalog,
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+        ):
+            app.retrieve_exemplar()
+            window = next(child for child in app.winfo_children() if isinstance(child, tk.Toplevel))
+            tree = next(self._dialog_widgets(window, ttk.Treeview))
+            (remote,) = tree.get_children()
+            (repository,) = tree.get_children(remote)
+            tree.focus(remote)
+            tree.event_generate("<<TreeviewOpen>>")
+            catalog.assert_not_called()
+
+            tree.focus(repository)
+            tree.event_generate("<<TreeviewOpen>>")
+            (retry,) = tree.get_children(repository)
+            self.assertEqual(tree.item(retry, "text"), "Collapse and expand to retry")
+            self.assertIn("offline", show_error.call_args.args[1])
+            tree.event_generate("<<TreeviewOpen>>")
+            (empty,) = tree.get_children(repository)
+            self.assertEqual(tree.item(empty, "text"), "No complete exemplars.")
+            tree.event_generate("<<TreeviewOpen>>")
+            self.assertEqual(catalog.call_count, 2)
+            self._dialog_button(window, "Cancel").invoke()
+        self.assertFalse(window.winfo_exists())
+
+    def test_genai_model_discovery_handles_empty_provider_list_and_restores_preference(self):
+        if not self._in_isolated_tk_process():
+            return
+        app = self._open_isolated_ide()
+        app._restore_genai_selection("ollama|preferred")
+        with (
+            mock.patch.object(pyopl_ide_bootstrap, "list_openai_models", side_effect=OSError("offline")),
+            mock.patch.object(pyopl_ide_bootstrap, "list_elm_models", return_value=[]),
+            mock.patch.object(pyopl_ide_bootstrap, "list_gemini_models", side_effect=OSError("offline")),
+            mock.patch.object(pyopl_ide_bootstrap, "list_ollama_models", side_effect=OSError("offline")) as ollama,
+            mock.patch.object(pyopl_ide_bootstrap.threading, "Thread") as thread,
+            mock.patch.object(app, "after") as schedule,
+        ):
+            app._build_genai_model_menus_async()
+            app._build_genai_model_menus_async()
+            thread.assert_called_once()
+            _, poll, results = schedule.call_args.args
+            poll(results)
+            self.assertTrue(app._genai_loading)
+            self.assertEqual(schedule.call_count, 2)
+            thread.call_args.kwargs["target"]()
+            poll(results)
+            self.assertFalse(app._genai_loading)
+            self.assertEqual(app.genai_menu.entrycget(0, "label"), "No models available")
+            self.assertIsNone(app.genai_model)
+
+            ollama.side_effect = None
+            ollama.return_value = ["another", "preferred"]
+            app._build_genai_model_menus_async()
+            thread.call_args.kwargs["target"]()
+            _, poll, results = schedule.call_args.args
+            poll(results)
+        self.assertEqual((app.genai_provider, app.genai_model), ("ollama", "preferred"))
+        self.assertEqual(app._load_settings()["genai-selection"], "ollama|preferred")
 
     def test_discovered_model_generates_editor_files_and_request_output(self):
         if not self._in_isolated_tk_process():
@@ -893,6 +1070,36 @@ class TestPyOPLIDETyping(unittest.TestCase):
                 buttons[label].invoke()
             self.assertEqual(showerror.call_args_list, [mock.call("Regex error", "Invalid regular expression")] * 3)
         self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA item42 item17")
+        find.delete(0, "end")
+        find.insert(0, r"item(\d+)")
+        replacement.delete(0, "end")
+        replacement.insert(0, r"\9")
+        buttons["Next"].invoke()
+        with mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error:
+            buttons["Replace"].invoke()
+            show_error.assert_called_once_with("Regex error", "Invalid regular expression")
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A ALPHA item42 item17")
+
+        regex.invoke()
+        editor.tag_remove("find_match", "1.0", "end")
+        editor.tag_remove("sel", "1.0", "end")
+        find.delete(0, "end")
+        find.insert(0, "ALPHA")
+        replacement.delete(0, "end")
+        replacement.insert(0, "last")
+        buttons["Next"].invoke()
+        first = editor.index("sel.first")
+        buttons["Next"].invoke()
+        self.assertEqual(editor.index("sel.first"), first)
+        buttons["Replace"].invoke()
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A last item42 item17")
+
+        find.delete(0, "end")
+        find.insert(0, "absent")
+        changed.reset_mock()
+        buttons["Replace"].invoke()
+        changed.assert_not_called()
+        self.assertEqual(editor.get("1.0", "end-1c"), "Alpha A last item42 item17")
         buttons["Close"].invoke()
         self.assertFalse(window.winfo_exists())
 

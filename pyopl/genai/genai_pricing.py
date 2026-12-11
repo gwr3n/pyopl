@@ -155,7 +155,7 @@ def _read_pricing_text(src: str) -> str:
         req = urllib.request.Request(src, headers={"User-Agent": "pyopl/1.0"})
         with urllib.request.urlopen(req, timeout=10) as resp:  # nosec B310
             return resp.read().decode("utf-8", errors="replace")
-    return open(src, "r", encoding="utf8").read()
+    return Path(src).read_text(encoding="utf-8")
 
 
 def _numeric_to_per_1m(value: Any) -> Optional[float]:

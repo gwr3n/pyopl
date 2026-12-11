@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -186,6 +187,39 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             self.assertIsNone(editor.marked_tab_text)
             bar.__setitem__.assert_any_call("value", 100)
 
+    def test_large_save_failures_preserve_destination_and_editor_baseline(self):
+        for stage in ("create", "stream", "replace"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "large.dat"
+                destination.write_text("previous", encoding="utf-8")
+                editor = pyopl_ide_bootstrap._EditorBufferState(path=str(destination), saved_text="previous")
+                host, dialog = mock.Mock(), mock.Mock()
+                host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), mock.Mock())
+                text = ChunkedDummyText("x" * 1_100_000)
+                host.data_text = text
+                error = OSError(f"{stage} failed")
+                with (
+                    mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+                    self.assertLogs(pyopl_ide_bootstrap.__name__, level="ERROR"),
+                ):
+                    if stage == "create":
+                        with mock.patch.object(pyopl_ide_bootstrap.tempfile, "NamedTemporaryFile", side_effect=error):
+                            OPLIDE._save_editor_to_path(host, editor, text, mock.Mock(), str(destination), "Data")
+                    elif stage == "stream":
+                        host._write_editor_chunks.side_effect = error
+                        OPLIDE._save_editor_to_path(host, editor, text, mock.Mock(), str(destination), "Data")
+                    else:
+                        OPLIDE._save_editor_to_path(host, editor, text, mock.Mock(), str(destination), "Data")
+                        complete = host._write_editor_chunks.call_args.args[4]
+                        with mock.patch.object(pyopl_ide_bootstrap.os, "replace", side_effect=error):
+                            complete(text.value)
+                self.assertIn(str(error), show_error.call_args.args[1])
+                dialog.destroy.assert_called_once()
+                host._save_session.assert_not_called()
+                self.assertEqual(editor.saved_text, "previous")
+                self.assertEqual(destination.read_text(encoding="utf-8"), "previous")
+                self.assertEqual(list(destination.parent.iterdir()), [destination])
+
     def test_chunked_save_preserves_unicode_without_implicit_newline(self):
         if os.environ.get("PYOPL_UNICODE_SAVE_TEST") != "1":
             result = subprocess.run(
@@ -361,6 +395,84 @@ class TestIDEUtilitiesMore(unittest.TestCase):
             self.assertEqual(destination.read_text(encoding="utf-8"), "previous")
             self.assertIn("invalid model", showerror.call_args.args[1])
             self.assertEqual(list(Path(directory).iterdir()), [destination])
+
+    def test_export_rejects_blank_model_cancelled_picker_and_unsupported_extension(self):
+        host = mock.Mock()
+        host._ensure_no_active_operation.return_value = True
+        host._model_editor_state = pyopl_ide_bootstrap._EditorBufferState()
+        host.model_text = ChunkedDummyText(" \n")
+        host.data_text = ChunkedDummyText("")
+        with (
+            mock.patch.object(pyopl_ide_bootstrap.filedialog, "asksaveasfilename", side_effect=["", "output.txt"]) as picker,
+            mock.patch.object(pyopl_ide_bootstrap.messagebox, "showwarning") as warn,
+        ):
+            OPLIDE.export_model(host)
+            picker.assert_not_called()
+            warn.assert_called_once_with("Export model", "Model editor is empty.")
+
+            host.model_text = ChunkedDummyText("minimize 0;")
+            warn.reset_mock()
+            OPLIDE.export_model(host)
+            warn.assert_not_called()
+            OPLIDE.export_model(host)
+            self.assertIn("supported export extension", warn.call_args.args[1])
+        host._export_model_with_progress.assert_not_called()
+
+    def test_export_cleans_staging_when_worker_cannot_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / "output.lp"
+            destination.write_text("previous", encoding="utf-8")
+            host, dialog, context = mock.Mock(), mock.Mock(), mock.Mock()
+            host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), mock.Mock())
+            context.Process.return_value.start.side_effect = RuntimeError("could not launch worker")
+            with (
+                mock.patch.object(pyopl_ide_bootstrap.multiprocessing, "get_context", return_value=context),
+                mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+                self.assertLogs(pyopl_ide_bootstrap.__name__, level="ERROR"),
+            ):
+                OPLIDE._export_model_with_progress(host, str(destination), "highs", "minimize 0;", "")
+            self.assertIn("could not launch worker", show_error.call_args.args[1])
+            dialog.after.assert_not_called()
+            dialog.destroy.assert_called_once()
+            context.Queue.return_value.close.assert_called_once()
+            self.assertEqual(destination.read_text(encoding="utf-8"), "previous")
+            self.assertEqual(list(destination.parent.iterdir()), [destination])
+
+    def test_export_rejects_unusable_worker_results_without_replacing_destination(self):
+        for response, expected in (
+            (("unexpected", None), "Invalid export worker message"),
+            (("done", None), "FileNotFoundError"),
+            (None, "exited unexpectedly (code 7)"),
+        ):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "output.lp"
+                destination.write_text("previous", encoding="utf-8")
+                host, dialog, context = mock.Mock(), mock.Mock(), mock.Mock()
+                host._file_progress_dialog.return_value = (dialog, mock.Mock(), mock.MagicMock(), mock.Mock())
+                messages, process = context.Queue.return_value, context.Process.return_value
+                process.pid = 123
+                process.exitcode = 7
+                process.is_alive.return_value = False
+                if response is None:
+                    messages.get_nowait.side_effect = [queue.Empty, queue.Empty]
+                    process.is_alive.side_effect = [True, False, False]
+                else:
+                    messages.get_nowait.return_value = response
+                with (
+                    mock.patch.object(pyopl_ide_bootstrap.multiprocessing, "get_context", return_value=context),
+                    mock.patch.object(pyopl_ide_bootstrap.messagebox, "showerror") as show_error,
+                    self.assertLogs(pyopl_ide_bootstrap.__name__, level="ERROR"),
+                ):
+                    OPLIDE._export_model_with_progress(host, str(destination), "highs", "minimize 0;", "")
+                    dialog.after.call_args.args[1]()
+                    if response is None:
+                        dialog.destroy.assert_not_called()
+                        dialog.after.call_args.args[1]()
+                self.assertIn(expected, show_error.call_args.args[1])
+                dialog.destroy.assert_called_once()
+                messages.close.assert_called_once()
+                self.assertEqual(destination.read_text(encoding="utf-8"), "previous")
+                self.assertEqual(list(Path(directory).iterdir()), [destination])
 
     def test_export_worker_writes_model_before_reporting_completion(self):
         with tempfile.TemporaryDirectory() as directory:

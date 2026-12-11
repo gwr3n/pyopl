@@ -1507,6 +1507,34 @@ class TestGenAIPricing(unittest.TestCase):
     def tearDown(self) -> None:
         genai_pricing.clear_pricing_cache()
 
+    def test_pricing_source_prefers_cwd_then_repository_then_package(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            cwd = root / "elsewhere"
+            package = root / "pyopl" / "genai"
+            cwd.mkdir()
+            package.mkdir(parents=True)
+            candidates = [base / genai_pricing.LOCAL_PRICING_FILENAME for base in (cwd, root, package)]
+            for path in candidates:
+                path.write_text("{}", encoding="utf-8")
+            with (
+                patch.object(genai_pricing.Path, "cwd", return_value=cwd),
+                patch.object(genai_pricing, "__file__", str(package / "genai_pricing.py")),
+            ):
+                for path in candidates:
+                    self.assertEqual(genai_pricing._resolve_pricing_source(), str(path))
+                    path.unlink()
+                self.assertEqual(genai_pricing._resolve_pricing_source(), genai_pricing.PRICING_URL)
+
+    def test_github_pricing_blob_uses_raw_content_url(self) -> None:
+        blob = "https://github.com/example/prices/blob/main/data.json"
+        with patch.object(genai_pricing.urllib.request, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value.read.return_value = b'{"model": {"input_cost_per_token": 0.000002}}'
+            self.assertEqual(genai_pricing._parse_pricing(blob), {"model": {"prompt_per_1M": 2.0, "completion_per_1M": None}})
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.full_url, "https://raw.githubusercontent.com/example/prices/main/data.json")
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 10)
+
     def test_parse_pricing_reads_markdown_table_and_inline_rows(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             pricing_path = Path(td) / "pricing.md"
@@ -1526,6 +1554,41 @@ class TestGenAIPricing(unittest.TestCase):
 
         self.assertEqual(rates["gpt-test"], {"prompt_per_1M": 10.0, "completion_per_1M": 2.5})
         self.assertEqual(rates["inline-model"], {"prompt_per_1M": 0.2, "completion_per_1M": 0.6})
+
+    def test_markdown_pricing_retains_partial_rates_and_uses_column_units(self) -> None:
+        pricing = "\n".join(
+            [
+                "# Provider prices",
+                "| Model | Prompt / 1M | Completion / 1K |",
+                "| input-only | $0.25 | unavailable |",
+                "| output-only | | $0.02 |",
+                "| overrides | $0.005 / 1K | $4 / 1M |",
+                "| Model | Prompt | Completion |",
+                "| no-column-units | $2 | $3 |",
+            ]
+        )
+        self.assertEqual(
+            genai_pricing._parse_markdown_pricing(pricing),
+            {
+                "input-only": {"prompt_per_1M": 0.25, "completion_per_1M": None},
+                "output-only": {"prompt_per_1M": None, "completion_per_1M": 20.0},
+                "overrides": {"prompt_per_1M": 5.0, "completion_per_1M": 4.0},
+                "no-column-units": {"prompt_per_1M": 2.0, "completion_per_1M": 3.0},
+            },
+        )
+
+    def test_parse_pricing_rejects_invalid_shape_and_unsupported_extension(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            for filename, content, warning in (
+                ("rates.json", "[]", "Expected pricing JSON object"),
+                ("rates.csv", "model,prompt,completion", "Unsupported pricing file extension"),
+            ):
+                with self.subTest(filename=filename):
+                    path = Path(directory) / filename
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertLogs(genai_pricing.__name__, level="WARNING") as logged:
+                        self.assertEqual(genai_pricing._parse_pricing(str(path)), {})
+                    self.assertIn(warning, logged.output[0])
 
     def test_parse_pricing_reads_litellm_json_rates(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1574,6 +1637,40 @@ class TestGenAIPricing(unittest.TestCase):
         )
         self.assertEqual(
             genai_pricing._extract_gemini_usage(gemini_resp, "input", "output"), {"prompt_tokens": 20, "completion_tokens": 7}
+        )
+
+    def test_openai_token_count_falls_back_in_order(self) -> None:
+        tokenizer = MagicMock()
+        tokenizer.encoding_for_model.return_value.encode.return_value = [1, 2, 3]
+        tokenizer.get_encoding.return_value.encode.return_value = [1, 2]
+        with patch.dict(sys.modules, {"tiktoken": tokenizer}):
+            self.assertEqual(genai_pricing._count_openai_tokens("hello", "known"), 3)
+            tokenizer.get_encoding.assert_not_called()
+
+            tokenizer.encoding_for_model.side_effect = KeyError("unknown")
+            self.assertEqual(genai_pricing._count_openai_tokens("hello", "unknown"), 2)
+            tokenizer.get_encoding.assert_called_once_with("o200k_base")
+
+            tokenizer.get_encoding.reset_mock()
+            tokenizer.get_encoding.side_effect = [ValueError("unavailable"), tokenizer.get_encoding.return_value]
+            self.assertEqual(genai_pricing._count_openai_tokens("hello", "unknown"), 2)
+            self.assertEqual(
+                [call.args for call in tokenizer.get_encoding.call_args_list], [("o200k_base",), ("cl100k_base",)]
+            )
+
+        with patch.dict(sys.modules, {"tiktoken": None}):
+            self.assertEqual(genai_pricing._count_openai_tokens("12345", "unknown"), 2)
+            self.assertEqual(genai_pricing._count_openai_tokens("", "unknown"), 0)
+
+    def test_gemini_usage_estimates_only_missing_counts(self) -> None:
+        response = SimpleNamespace(usage_metadata=SimpleNamespace(prompt_token_count=19))
+        self.assertEqual(
+            genai_pricing._extract_gemini_usage(response, "input", "12345"),
+            {"prompt_tokens": 19, "completion_tokens": 2},
+        )
+        self.assertEqual(
+            genai_pricing._extract_gemini_usage(object(), "12345", ""),
+            {"prompt_tokens": 2, "completion_tokens": 0},
         )
 
     def test_estimate_costs_uses_exact_and_substring_model_matches(self) -> None:
@@ -2095,6 +2192,34 @@ subject to { forall(a in Arcs) flow[a] <= 10; }
             pyopl_tree_of_thoughts._json_loads_relaxed(text),
             [{"model": "m1", "data": "d1"}, {"model": "m2", "data": "d2"}],
         )
+
+    def test_standard_extracts_nested_json_from_surrounding_prose(self) -> None:
+        module = import_module("pyopl.genai.pyopl_standard")
+        payload = '{"model": "minimize 0;", "data": "", "metadata": {"level": 1}}'
+        self.assertEqual(module.extract_json_from_markdown(f"Model follows: {payload}\nEnd."), payload)
+        self.assertEqual(module._json_loads_relaxed(f"Model follows: {payload}\nEnd."), json.loads(payload))
+        for text in ("No object", '{"model":'):
+            with self.subTest(text=text):
+                self.assertEqual(module.extract_json_from_markdown(text), text)
+
+    def test_tree_of_thoughts_extracts_quoted_brackets_and_nested_json(self) -> None:
+        module = pyopl_tree_of_thoughts
+        candidate = {"model": 'string label = "a]b\\c";', "data": "limits = [1, 2];"}
+        candidates = [candidate, {"model": "minimize 2;", "data": ""}]
+        array = json.dumps(candidates)
+        text = f"Candidates follow: {array}\nEnd."
+        self.assertEqual(module.extract_json_from_markdown(text), array)
+        self.assertEqual(module._json_loads_relaxed(text), candidates)
+
+        wrapped = {"candidates": [candidate]}
+        content = f'Preview: {{"note": "ignore me"}}\n```text\n{json.dumps(wrapped)}\n```'
+        self.assertEqual(module._json_loads_relaxed(content), [candidate])
+        self.assertEqual(module._json_loads_relaxed('Preview: {"candidates": []}\nEnd.'), {"candidates": []})
+        for malformed in ("No JSON", '[{"model":'):
+            with self.subTest(text=malformed):
+                self.assertEqual(module.extract_json_from_markdown(malformed), malformed)
+                with self.assertRaises(json.JSONDecodeError):
+                    module._json_loads_relaxed(malformed)
 
     def test_strategy_provider_and_llm_wrappers_delegate_to_base(self) -> None:
         for module_name in STRATEGY_MODULE_NAMES:
@@ -2871,6 +2996,140 @@ class TestGraphChainHelpers(unittest.TestCase):
 
 
 class TestStrategySolveLoops(unittest.TestCase):
+    def test_strategies_reject_missing_or_invalid_provider_responses(self) -> None:
+        candidate = json.dumps({"model": "minimize 0;", "data": ""})
+        for method in ("standard", "cafa", "chain_of_thought", "reflexion"):
+            module = import_module(f"pyopl.genai.pyopl_{method}")
+            for responses, error in (
+                ([""], "Empty model response"),
+                (['{"model": "minimize 0;"}'], "Failed to parse model response as JSON"),
+                ([candidate, ""], "Empty alignment"),
+                ([candidate, '{"aligned": "yes"}'], "Invalid alignment response JSON"),
+            ):
+                if method == "standard" and len(responses) > 1:
+                    continue
+                with (
+                    self.subTest(method=method, error=error),
+                    tempfile.TemporaryDirectory() as directory,
+                    patch.object(module.OPLCompiler, "compile_model", return_value=None),
+                    patch.object(module, "_llm_generate_text", side_effect=[(text, {}) for text in responses]) as generate,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        module.generative_solve(
+                            "Minimize zero",
+                            str(Path(directory) / "model.mod"),
+                            str(Path(directory) / "data.dat"),
+                            model_name="gpt-test",
+                            mode=module.Grammar.NONE,
+                            iterations=1,
+                            alignment_check=True,
+                            few_shot=False,
+                        )
+                    self.assertEqual(generate.call_count, len(responses))
+
+    def test_strategies_report_compilation_failure_even_when_pricing_is_unavailable(self) -> None:
+        candidate = json.dumps({"model": "minimize invalid;", "data": ""})
+        for method in ("standard", "cafa", "chain_of_thought", "reflexion"):
+            module = import_module(f"pyopl.genai.pyopl_{method}")
+            for failure, reflection in (
+                (module.SemanticError("invalid objective"), "Revise the objective."),
+                (ValueError("invalid objective"), ""),
+            ):
+                responses = [candidate, "Could not compile the objective."]
+                if method == "reflexion":
+                    responses.insert(1, reflection)
+                with (
+                    self.subTest(method=method, error=type(failure).__name__),
+                    tempfile.TemporaryDirectory() as directory,
+                    patch.object(module.OPLCompiler, "compile_model", side_effect=failure),
+                    patch.object(
+                        module, "_llm_generate_text", side_effect=[(text, {"prompt_tokens": 2}) for text in responses]
+                    ) as generate,
+                    patch.object(module, "_estimate_costs", side_effect=OSError("pricing unavailable")),
+                ):
+                    stats = module.generative_solve(
+                        "Minimize the objective",
+                        str(Path(directory) / "model.mod"),
+                        str(Path(directory) / "data.dat"),
+                        model_name="gpt-test",
+                        mode=module.Grammar.NONE,
+                        iterations=1,
+                        return_statistics=True,
+                        alignment_check=True,
+                        few_shot=False,
+                    )
+                self.assertEqual(stats["assessment"], "Could not compile the objective.")
+                self.assertIn("invalid objective", stats["syntax_errors"][0])
+                self.assertIn("invalid objective", generate.call_args.kwargs["input_text"])
+                self.assertEqual(stats["cost"]["estimated_costs"], {})
+                self.assertEqual(stats["cost"]["usage"]["prompt_tokens"], 2 * len(responses))
+
+    def test_alignment_checks_keep_accepted_candidate_and_retry_misalignment(self) -> None:
+        accepted = json.dumps({"model": "minimize 2;", "data": "limit = 2;"})
+        rejected = json.dumps({"model": "minimize 1;", "data": "limit = 1;"})
+        misaligned = json.dumps({"aligned": False, "assessment": "Wrong minimum."})
+        aligned = json.dumps({"aligned": True, "assessment": "Correct minimum."})
+        reflection = "Carry the revised minimum into the new model."
+        for method, responses in (
+            ("cafa", [accepted, aligned]),
+            ("chain_of_thought", [rejected, misaligned, accepted, aligned]),
+            ("reflexion", [rejected, misaligned, json.dumps({"reflection": reflection}), accepted, aligned]),
+        ):
+            module = import_module(f"pyopl.genai.pyopl_{method}")
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as directory:
+                model = Path(directory) / "model.mod"
+                data = Path(directory) / "data.dat"
+                with (
+                    patch.object(module.OPLCompiler, "compile_model", return_value=None),
+                    patch.object(module, "_llm_generate_text", side_effect=[(text, {}) for text in responses]) as generate,
+                    patch.object(module, "_estimate_costs", return_value={"total_cost": 0.0}),
+                ):
+                    stats = module.generative_solve(
+                        "Minimize two units",
+                        str(model),
+                        str(data),
+                        model_name="gpt-test",
+                        mode=module.Grammar.NONE,
+                        iterations=2,
+                        return_statistics=True,
+                        alignment_check=True,
+                        few_shot=False,
+                    )
+                self.assertEqual(stats["assessment"], "Correct minimum.")
+                self.assertEqual(model.read_text(encoding="utf-8"), "minimize 2;")
+                self.assertEqual(data.read_text(encoding="utf-8"), "limit = 2;")
+                self.assertEqual(generate.call_count, len(responses))
+                if method == "reflexion":
+                    self.assertIn("Wrong minimum.", generate.call_args_list[2].kwargs["input_text"])
+                    self.assertIn(reflection, generate.call_args_list[3].kwargs["input_text"])
+
+    def test_standard_enforces_single_sample_without_alignment_or_examples(self) -> None:
+        module = import_module("pyopl.genai.pyopl_standard")
+        candidate = json.dumps({"model": "minimize 0;", "data": ""})
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(module, "_get_grammar_implementation", return_value="test grammar") as grammar,
+            patch.object(module, "_gather_few_shots") as examples,
+            patch.object(module.OPLCompiler, "compile_model", return_value=None) as compiler,
+            patch.object(module, "_llm_generate_text", side_effect=[(candidate, {}), ("  Single sample.  ", {})]) as llm,
+            patch.object(module, "_estimate_costs", return_value={}),
+        ):
+            result = module.generative_solve(
+                "Minimize zero",
+                str(Path(directory) / "model.mod"),
+                str(Path(directory) / "data.dat"),
+                model_name="gpt-test",
+                mode=module.Grammar.NONE,
+                iterations=3,
+                alignment_check=True,
+                few_shot=True,
+            )
+        self.assertEqual(result, "Single sample.")
+        compiler.assert_called_once_with("minimize 0;", "")
+        grammar.assert_called_once_with(module.Grammar.BNF)
+        examples.assert_not_called()
+        self.assertEqual(llm.call_count, 2)
+
     def test_common_strategy_solve_loops_with_mocked_llm(self) -> None:
         module_names = [
             "pyopl.genai.pyopl_standard",
@@ -3176,6 +3435,92 @@ class TestStrategySolveLoops(unittest.TestCase):
             self.assertEqual(Path(model_file).read_text(encoding="utf-8"), "dvar int x;")
             self.assertEqual(stats["assessment"], "tot assessment")
             self.assertEqual(stats["cost"]["estimated_costs"], {"total_cost": 0.7})
+
+    def test_tree_of_thoughts_refines_best_compiling_candidate(self) -> None:
+        module = pyopl_tree_of_thoughts
+        initial = json.dumps(
+            {
+                "candidates": [
+                    "ignore prose",
+                    {"model": "missing data"},
+                    {"model": "semantic failure", "data": ""},
+                    {"model": "unexpected failure", "data": ""},
+                    {"model": "minimize 1;", "data": "limit = 1;"},
+                    {"model": "outside branch limit", "data": ""},
+                ]
+            }
+        )
+        responses = [
+            initial,
+            "No JSON here",
+            json.dumps({"model": "minimize 2;", "data": "limit = 2;"}),
+            json.dumps({"aligned": True, "assessment": "Corrected minimum."}),
+        ]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(
+                module.OPLCompiler,
+                "compile_model",
+                side_effect=[module.SemanticError("bad declaration"), ValueError("bad shape"), None, None],
+            ) as compiler,
+            patch.object(
+                module, "_llm_generate_text", side_effect=[(text, {"prompt_tokens": 2}) for text in responses]
+            ) as llm,
+            patch.object(module, "_estimate_costs", side_effect=OSError("pricing unavailable")),
+        ):
+            model, data = (Path(directory) / name for name in ("model.mod", "data.dat"))
+            stats = module.generative_solve(
+                "Minimize two units",
+                str(model),
+                str(data),
+                model_name="gpt-test",
+                mode=module.Grammar.NONE,
+                iterations=3,
+                return_statistics=True,
+                alignment_check=True,
+                few_shot=False,
+            )
+            self.assertEqual(model.read_text(encoding="utf-8"), "minimize 2;")
+            self.assertEqual(data.read_text(encoding="utf-8"), "limit = 2;")
+        parent = llm.call_args_list[2].kwargs["input_text"]
+        self.assertIn("<parent_candidate>", parent)
+        self.assertIn("minimize 1;", parent)
+        self.assertNotIn("semantic failure", parent)
+        self.assertEqual(compiler.call_count, 4)
+        self.assertEqual(llm.call_count, 4)
+        self.assertEqual(stats["iterations"], 2)
+        self.assertEqual(stats["syntax_errors"], [])
+        self.assertEqual(stats["assessment"], "Corrected minimum.")
+        self.assertEqual(stats["cost"]["usage"]["prompt_tokens"], 8)
+        self.assertEqual(stats["cost"]["estimated_costs"], {})
+
+    def test_tree_of_thoughts_rejects_expansion_without_usable_candidates(self) -> None:
+        module = pyopl_tree_of_thoughts
+        for response, error in (
+            ("", "Empty expansion response"),
+            ('{"reason": "no candidate"}', "Expected a JSON array"),
+            ('[null, {"model": "minimize 0;"}]', "No valid candidates"),
+        ):
+            with (
+                self.subTest(response=response),
+                tempfile.TemporaryDirectory() as directory,
+                patch.object(module, "_llm_generate_text", return_value=(response, {})),
+                patch.object(module.OPLCompiler, "compile_model") as compiler,
+            ):
+                model, data = (Path(directory) / name for name in ("model.mod", "data.dat"))
+                with self.assertRaisesRegex(RuntimeError, error):
+                    module.generative_solve(
+                        "Minimize zero",
+                        str(model),
+                        str(data),
+                        model_name="gpt-test",
+                        mode=module.Grammar.NONE,
+                        iterations=1,
+                        few_shot=False,
+                    )
+                compiler.assert_not_called()
+                self.assertFalse(model.exists())
+                self.assertFalse(data.exists())
 
     def test_chain_of_experts_solve_loop_with_mocked_chain(self) -> None:
         coe = import_module("pyopl.genai.pyopl_chain_of_experts")
