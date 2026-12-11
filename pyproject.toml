@@ -47,7 +47,7 @@ dev = [
   "flake8",
   "mypy",
   "scipy-stubs",
-  "coverage[toml]",
+  "coverage[toml]>=7.10",
   "build",
   "twine",
   "lizard",
@@ -92,14 +92,14 @@ max-line-length = 300
 extend-ignore = ["E203", "W503", "F811"]
 
 [tool.coverage.run]
+patch = ["subprocess"]
 omit = [
   "tools/test_logger.py",
   "tools/genai_modelling.py",
   "tools/examples.py",
   "tools/_sparse_example.py",
   "test/*",
-  "pyopl/__main__.py",
-  "pyopl/pyopl_ide_bootstrap.py",
+  "pyopl/__main__.py"
 ]
 
 [tool.ruff]

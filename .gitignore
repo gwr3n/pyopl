@@ -38,6 +38,7 @@ venv*
 
 # Coverage / profiling
 .coverage
+.coverage.*
 
 # PyOPL session files
 .pyopl_session
